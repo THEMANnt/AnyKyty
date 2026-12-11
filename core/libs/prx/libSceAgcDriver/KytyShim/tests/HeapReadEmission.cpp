@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvForwarding.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -572,6 +573,8 @@ std::vector<Instruction> Parse(const std::vector<uint32_t>& spirv) {
 	}
 	return instructions;
 }
+
+std::vector<Instruction> Parse(const std::vector<uint32_t>&&) = delete;
 
 struct ServingHeap final: IR::ImageHeapSource {
 	std::array<IR::DescriptorValue, 1> kinds;
@@ -1482,6 +1485,50 @@ size_t CountOpInFunction(const std::vector<Instruction>& instructions, uint32_t 
 	return count;
 }
 
+size_t CountSetupLoadsInFunction(const std::vector<Instruction>& insts, uint32_t function_id) {
+	std::map<uint32_t, uint32_t> ptr_storage;
+	std::map<uint32_t, uint32_t> value_type;
+	std::map<uint32_t, uint32_t> root_var;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpTypePointer && inst.words.size() >= 4u) {
+			ptr_storage[inst.words[1]] = inst.words[2];
+		} else if (inst.op == spv::OpVariable && inst.words.size() >= 4u) {
+			value_type[inst.words[2]] = inst.words[1];
+			root_var[inst.words[2]]   = inst.words[2];
+		} else if ((inst.op == spv::OpAccessChain || inst.op == spv::OpInBoundsAccessChain) && inst.words.size() >= 4u) {
+			value_type[inst.words[2]] = inst.words[1];
+			const auto it             = root_var.find(inst.words[3]);
+			root_var[inst.words[2]]   = it != root_var.end() ? it->second : inst.words[3];
+		} else if (inst.op == spv::OpFunctionParameter && inst.words.size() >= 3u) {
+			value_type[inst.words[2]] = inst.words[1];
+		}
+	}
+	bool   in_fn = false;
+	size_t count = 0;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u) {
+			in_fn = inst.words[2] == function_id;
+			continue;
+		}
+		if (!in_fn) continue;
+		if (inst.op == spv::OpFunctionEnd) break;
+		if (inst.op == spv::OpLoad && inst.words.size() >= 4u) {
+			const auto ptr     = inst.words[3];
+			const auto root_it = root_var.find(ptr);
+			const auto root    = root_it != root_var.end() ? root_it->second : ptr;
+			const auto type_it = value_type.find(root);
+			if (type_it == value_type.end()) continue;
+			const auto cls_it = ptr_storage.find(type_it->second);
+			if (cls_it == ptr_storage.end()) continue;
+			if (cls_it->second == spv::StorageClassUniform || cls_it->second == spv::StorageClassPushConstant ||
+			    cls_it->second == spv::StorageClassPrivate) {
+				++count;
+			}
+		}
+	}
+	return count;
+}
+
 void CheckLiveFormattedOutliningControlAndSetup() {
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
@@ -1536,7 +1583,8 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		    0xe01c1020u, 0x80010a01u, 0xe01c1030u, 0x80010e01u,
 		    0xbf810000u,
 		};
-		const auto insts    = Parse(compile_code(code, 0x51a4u));
+		const auto spirv    = compile_code(code, 0x51a4u);
+		const auto insts    = Parse(spirv);
 		const auto names    = FunctionNames(insts);
 		const auto controls = FunctionControls(insts);
 		uint32_t   load_fn = 0, store_fn = 0, decode_fn = 0, encode_fn = 0;
@@ -1549,15 +1597,21 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		Check(load_fn != 0u && store_fn != 0u && decode_fn != 0u && encode_fn != 0u,
 		      "live formatted control (4 calls): expected helpers emitted");
 		Check(controls.at(load_fn) == spv::FunctionControlMaskNone,
-		      "live formatted control (4 calls): load_live_formatted is not DontInline below threshold 8");
+		      "live formatted control (4 calls): load_live_formatted is MaskNone");
 		Check(controls.at(store_fn) == spv::FunctionControlMaskNone,
-		      "live formatted control (4 calls): store_live_formatted is not DontInline below threshold 8");
+		      "live formatted control (4 calls): store_live_formatted is MaskNone");
 		Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
 		      "live formatted control (4 calls): decode_live_buffer_component is not DontInline");
 		Check(controls.at(encode_fn) == spv::FunctionControlMaskNone,
 		      "live formatted control (4 calls): encode_formatted_buffer_d32 is not DontInline");
+		Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
+		      "live formatted control (4 calls): load_live_formatted emits 0 OpUMod");
 		Check(CountOpInFunction(insts, store_fn, spv::OpUMod) == 0u,
 		      "live formatted control (4 calls): store_live_formatted emits 0 OpUMod");
+		Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
+		      "live formatted control (4 calls): load_live_formatted hoists setup loads");
+		Check(CountSetupLoadsInFunction(insts, store_fn) == 0u,
+		      "live formatted control (4 calls): store_live_formatted hoists setup loads");
 		Check(FunctionBranchesBeforeLoad(insts, load_fn),
 		      "live formatted control (4 calls): load_live_formatted guards setup behind active");
 		Check(FunctionBranchesBeforeLoad(insts, store_fn),
@@ -1572,7 +1626,8 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		    0xe01c1000u, 0x80010201u,
 		    0xbf810000u,
 		};
-		const auto insts = Parse(compile_code(code, 0x51a5u));
+		const auto spirv = compile_code(code, 0x51a5u);
+		const auto insts = Parse(spirv);
 		const auto names = FunctionNames(insts);
 		uint32_t   load_fn = 0;
 		for (const auto& [id, name]: names) {
@@ -1580,8 +1635,10 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		}
 		Check(load_fn != 0u, "live formatted 1-component: emits load_live_formatted");
 		if (load_fn != 0u) {
-			Check(CountOpInFunction(insts, load_fn, spv::OpUMod) <= 1u,
-			      "live formatted 1-component: emits at most 1 OpUMod");
+			Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
+			      "live formatted 1-component: emits 0 OpUMod");
+			Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
+			      "live formatted 1-component: hoists setup loads");
 		}
 	}
 	{
@@ -1599,7 +1656,8 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		    0xe01c1000u, 0x80010201u,
 		    0xbf810000u,
 		};
-		const auto insts    = Parse(compile_code(code, 0x51a6u));
+		const auto spirv    = compile_code(code, 0x51a6u);
+		const auto insts    = Parse(spirv);
 		const auto names    = FunctionNames(insts);
 		const auto controls = FunctionControls(insts);
 		uint32_t   load_fn = 0, decode_fn = 0;
@@ -1609,10 +1667,14 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		}
 		Check(load_fn != 0u && decode_fn != 0u, "live formatted control (8 calls): helpers emitted");
 		if (load_fn != 0u && decode_fn != 0u) {
-			Check(controls.at(load_fn) == spv::FunctionControlDontInlineMask,
-			      "live formatted control (8 calls): load_live_formatted is DontInline at >= 8 calls");
+			Check(controls.at(load_fn) == spv::FunctionControlMaskNone,
+			      "live formatted control (8 calls): load_live_formatted stays MaskNone");
 			Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
 			      "live formatted control (8 calls): decode_live_buffer_component stays MaskNone");
+			Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
+			      "live formatted control (8 calls): load_live_formatted emits 0 OpUMod");
+			Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
+			      "live formatted control (8 calls): load_live_formatted hoists setup loads");
 		}
 	}
 	{
@@ -1627,7 +1689,8 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		    0xe01c1000u, 0x80010201u,
 		    0xbf810000u,
 		};
-		const auto insts    = Parse(compile_code(code, 0x51a7u));
+		const auto spirv    = compile_code(code, 0x51a7u);
+		const auto insts    = Parse(spirv);
 		const auto names    = FunctionNames(insts);
 		const auto controls = FunctionControls(insts);
 		bool       saw_bda  = false;
@@ -1706,9 +1769,8 @@ void CheckImageHeapNonUniformAndNoSubgroupInHelper() {
 			if (name == "sample_image_heap") helper = id;
 		}
 		Check(helper != 0u, "image heap nonuniform: sample_image_heap emitted");
-		const auto expected_ctrl = samples >= 8u ? spv::FunctionControlDontInlineMask : spv::FunctionControlMaskNone;
-		Check(controls.at(helper) == expected_ctrl,
-		      "image heap nonuniform: function control matches threshold");
+		Check(controls.at(helper) == spv::FunctionControlMaskNone,
+		      "image heap nonuniform: sample_image_heap stays MaskNone");
 		Check(CountOpInFunction(insts, helper, spv::OpGroupNonUniformBroadcastFirst) == 0u &&
 		          CountOpInFunction(insts, helper, spv::OpGroupNonUniformElect) == 0u,
 		      "image heap nonuniform: no subgroup ops inside sample_image_heap");
@@ -1911,6 +1973,106 @@ void CheckDirectImageNoCoordHoist() {
 	      "direct image no coord hoist: image OpLoad precedes coord construction");
 }
 
+void CheckForwardingDoesNotMergeMutableHelperCalls() {
+	enum class Mode {
+		StoreBetween,
+		BarrierBetween,
+		VolatileLoad,
+		CoherentBuffer,
+		PureReadOnly,
+	};
+	auto build_module = [](Mode mode) {
+		std::vector<uint32_t> words {spv::MagicNumber, 0x00010300u, 0u, 42u, 0u};
+		auto emit = [&](uint32_t op, std::initializer_list<uint32_t> ops) {
+			words.push_back((static_cast<uint32_t>(ops.size() + 1u) << spv::WordCountShift) | op);
+			words.insert(words.end(), ops.begin(), ops.end());
+		};
+		const uint32_t t_void = 1, t_u32 = 2, t_rt = 3, t_blk = 4, t_ptr_sb_blk = 5, t_ptr_sb_u32 = 6;
+		const uint32_t t_ptr_priv_u32 = 7, t_fn_main = 8, t_fn_read = 9;
+		const uint32_t c0 = 10, c1 = 11, c2 = 12;
+		const uint32_t v_buf = 13, v_priv = 14;
+		const uint32_t f_main = 15, l_main = 16, f_read = 17, p_idx = 18, l_read = 19;
+		const uint32_t r_ptr = 20, r_val = 21;
+		const uint32_t m_a = 22, m_b = 23, m_sum = 24, m_sptr = 25;
+
+		emit(spv::OpCapability, {spv::CapabilityShader});
+		emit(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+		emit(spv::OpEntryPoint, {spv::ExecutionModelGLCompute, f_main, 0x6e69616du, 0u});
+		emit(spv::OpExecutionMode, {f_main, spv::ExecutionModeLocalSize, 1u, 1u, 1u});
+		emit(spv::OpDecorate, {t_rt, spv::DecorationArrayStride, 4u});
+		emit(spv::OpMemberDecorate, {t_blk, 0u, spv::DecorationOffset, 0u});
+		emit(spv::OpDecorate, {t_blk, spv::DecorationBlock});
+		emit(spv::OpDecorate, {v_buf, spv::DecorationDescriptorSet, 0u});
+		emit(spv::OpDecorate, {v_buf, spv::DecorationBinding, 0u});
+		if (mode == Mode::CoherentBuffer) {
+			emit(spv::OpDecorate, {v_buf, spv::DecorationCoherent});
+		}
+		emit(spv::OpTypeVoid, {t_void});
+		emit(spv::OpTypeInt, {t_u32, 32u, 0u});
+		emit(spv::OpTypeRuntimeArray, {t_rt, t_u32});
+		emit(spv::OpTypeStruct, {t_blk, t_rt});
+		emit(spv::OpTypePointer, {t_ptr_sb_blk, spv::StorageClassStorageBuffer, t_blk});
+		emit(spv::OpTypePointer, {t_ptr_sb_u32, spv::StorageClassStorageBuffer, t_u32});
+		emit(spv::OpTypePointer, {t_ptr_priv_u32, spv::StorageClassPrivate, t_u32});
+		emit(spv::OpTypeFunction, {t_fn_main, t_void});
+		emit(spv::OpTypeFunction, {t_fn_read, t_u32, t_u32});
+		emit(spv::OpConstant, {t_u32, c0, 0u});
+		emit(spv::OpConstant, {t_u32, c1, 1u});
+		emit(spv::OpConstant, {t_u32, c2, 2u});
+		emit(spv::OpVariable, {t_ptr_sb_blk, v_buf, spv::StorageClassStorageBuffer});
+		emit(spv::OpVariable, {t_ptr_priv_u32, v_priv, spv::StorageClassPrivate});
+
+		emit(spv::OpFunction, {t_u32, f_read, spv::FunctionControlMaskNone, t_fn_read});
+		emit(spv::OpFunctionParameter, {t_u32, p_idx});
+		emit(spv::OpLabel, {l_read});
+		emit(spv::OpAccessChain, {t_ptr_sb_u32, r_ptr, v_buf, c0, p_idx});
+		if (mode == Mode::VolatileLoad) {
+			emit(spv::OpLoad, {t_u32, r_val, r_ptr, spv::MemoryAccessVolatileMask});
+		} else {
+			emit(spv::OpLoad, {t_u32, r_val, r_ptr});
+		}
+		emit(spv::OpReturnValue, {r_val});
+		emit(spv::OpFunctionEnd, {});
+
+		emit(spv::OpFunction, {t_void, f_main, spv::FunctionControlMaskNone, t_fn_main});
+		emit(spv::OpLabel, {l_main});
+		emit(spv::OpFunctionCall, {t_u32, m_a, f_read, c0});
+		if (mode == Mode::StoreBetween) {
+			emit(spv::OpAccessChain, {t_ptr_sb_u32, m_sptr, v_buf, c0, c1});
+			emit(spv::OpStore, {m_sptr, m_a});
+		} else if (mode == Mode::BarrierBetween) {
+			emit(spv::OpControlBarrier, {c2, c2, c0});
+		}
+		emit(spv::OpFunctionCall, {t_u32, m_b, f_read, c0});
+		emit(spv::OpIAdd, {t_u32, m_sum, m_a, m_b});
+		emit(spv::OpStore, {v_priv, m_sum});
+		emit(spv::OpReturn, {});
+		emit(spv::OpFunctionEnd, {});
+		return std::pair {words, f_main};
+	};
+
+	const struct {
+		Mode        mode;
+		size_t      expected_calls;
+		const char* label;
+	} cases[] {
+	    {Mode::StoreBetween, 2u, "forwarding mutable helper: OpStore prevents GVN merge"},
+	    {Mode::BarrierBetween, 2u, "forwarding mutable helper: OpControlBarrier prevents GVN merge"},
+	    {Mode::VolatileLoad, 2u, "forwarding mutable helper: Volatile OpLoad prevents GVN merge"},
+	    {Mode::CoherentBuffer, 2u, "forwarding mutable helper: Coherent buffer prevents GVN merge"},
+	    {Mode::PureReadOnly, 1u, "forwarding mutable helper: read-only non-coherent helper still merges"},
+	};
+	for (const auto& entry: cases) {
+		auto [module, main_fn] = build_module(entry.mode);
+		Recompiler::Spirv::ForwardMaskedSelects(module, 0u, 0u);
+		bool       valid    = false;
+		const auto messages = ValidationMessages(module, valid);
+		Check(valid, std::string(entry.label) + ": validates: " + messages);
+		const auto insts = Parse(module);
+		Check(CountOpInFunction(insts, main_fn, spv::OpFunctionCall) == entry.expected_calls, entry.label);
+	}
+}
+
 }
 
 int main() {
@@ -1938,6 +2100,7 @@ int main() {
 		CheckImageHeapNonUniformAndNoSubgroupInHelper();
 		CheckLiveFormattedOutliningWaveSplitWithLds();
 		CheckDirectImageNoCoordHoist();
+		CheckForwardingDoesNotMergeMutableHelperCalls();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

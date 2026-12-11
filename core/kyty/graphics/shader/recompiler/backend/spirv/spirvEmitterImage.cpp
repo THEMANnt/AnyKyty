@@ -1542,9 +1542,7 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, uint
 			const auto function = state.builder.AllocateId();
 			state.image_heap_helpers.emplace(key, function);
 			const auto signature = state.builder.Type(spv::OpTypeFunction, u4, u32, coord_type, lod_type);
-			const auto control = (count >= 8u || !state.program.inlined_call_entries.empty())
-			                         ? spv::FunctionControlDontInlineMask
-			                         : spv::FunctionControlMaskNone;
+			const auto control = spv::FunctionControlMaskNone;
 			state.builder.AddName(function, key.is_sample ? "sample_image_heap" : "fetch_image_heap");
 			state.builder.AddFunction(spv::OpFunction, u4, function, control, signature);
 			const auto entry = state.builder.AllocateId();

@@ -309,6 +309,9 @@ struct EmitterState {
 		std::array<uint32_t, 4> inv {};
 		std::array<uint32_t, 4> convert {};
 		std::array<uint32_t, 4> constant {};
+		std::array<uint32_t, 4> store_kind {};
+		std::array<uint32_t, 4> store_size {};
+		std::array<uint32_t, 4> store_offset {};
 	};
 	std::vector<LiveFormat>                         live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
@@ -358,7 +361,12 @@ struct EmitterState {
 		uint32_t component_count = 4u;
 		auto operator<=>(const ImageHeapHelperKey&) const = default;
 	};
-	std::map<LiveFormatHelperKey, uint32_t>          live_format_helpers;
+	struct LiveFormatHelperEntry {
+		uint32_t function     = 0;
+		uint32_t binding_type = 0;
+	};
+	std::map<LiveFormatHelperKey, LiveFormatHelperEntry> live_format_helpers;
+	std::map<std::array<uint32_t, 4>, uint32_t>      live_format_binding_values;
 	std::map<ImageHeapHelperKey, uint32_t>           image_heap_helpers;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
