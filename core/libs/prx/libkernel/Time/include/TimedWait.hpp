@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIMEDWAIT_HPP
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -194,7 +195,9 @@ public:
         }
 #endif
         CoarseWaiter registered{coarseWaiters};
+        const int savedErrno = errno;
         coarse->wait(lock);
+        errno = savedErrno;
     }
 
     template <class TLock>
@@ -209,10 +212,17 @@ public:
         }
 #endif
         CoarseWaiter registered{coarseWaiters};
+        const int savedErrno = errno;
+        bool signaled = false;
         for (;;) {
-            if (coarse->wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout) return true;
-            if (ClockNanos() >= deadlineNanos) return false;
+            if (coarse->wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout) {
+                signaled = true;
+                break;
+            }
+            if (ClockNanos() >= deadlineNanos) break;
         }
+        errno = savedErrno;
+        return signaled;
     }
 
     template <class TLock, class TPredicate>
