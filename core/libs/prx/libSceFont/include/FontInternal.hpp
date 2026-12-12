@@ -19,12 +19,25 @@
 
 #include "prx/libSceFont/include/FontDriver.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace Font {
 
 template <typename T>
 bool CopyOutGuest(T* destination, const T& value) {
     return GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
+
+template <typename T>
+bool OutputWritable(T* destination) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, sizeof(T));
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, sizeof(T));
+    }
+    errno = savedErrno;
+    return writable;
 }
 
 template <typename T>
@@ -175,7 +188,6 @@ const RenderedGlyphCacheEntry* FindRenderedGlyph(const FontState& state, FT_Face
 RenderedGlyphCacheEntry& AcquireRenderedGlyphSlot(FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY);
 
 bool IsSystemFontSet(std::uint32_t fontSetType);
-std::vector<SystemFontFile> SystemFontCandidates(std::uint32_t fontSetType);
 std::filesystem::path SystemFontDirectory();
 std::optional<SystemFontFile> FindSystemFontFile(std::uint32_t fontSetType);
 std::vector<SystemFontFile> FindSystemFontFallbackFiles(std::uint32_t fontSetType);
