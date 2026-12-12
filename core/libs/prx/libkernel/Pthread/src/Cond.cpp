@@ -117,8 +117,12 @@ struct WakingLock {
     void lock() {
         if (MutexOperations::SpinAcquire(mutex, native))
             return;
+#ifdef _WIN32
+        TimedWait::ParkAcquire(mutex, [&] { return native.try_lock(); }, nullptr);
+#else
         TimedWait::DeliverableWait wait;
         native.lock();
+#endif
     }
     void unlock() {
         native.unlock();
