@@ -101,6 +101,8 @@ struct PthreadCondState {
 struct PthreadCondPrivate {
     std::shared_ptr<PthreadCondState> _state = std::make_shared<PthreadCondState>();
     int _clockid = 0;
+    std::string _name;
+    bool _named = false;
 };
 
 struct PthreadSemPrivate {
@@ -122,6 +124,7 @@ static constexpr int GUEST_EXPLICIT_SCHED = 0;
 static constexpr int GUEST_INHERIT_SCHED = 4;
 static constexpr int GUEST_SCOPE_PROCESS = 0;
 static constexpr int GUEST_SCOPE_SYSTEM = 2;
+static constexpr std::size_t GUEST_DEFAULT_GUARD_SIZE = 0x4000;
 
 inline int GuestCpuFromHost(unsigned hostCpu, KernelCpumask threadAffinity) {
     KernelCpumask mask = threadAffinity & DEFAULT_THREAD_AFFINITY;
@@ -140,7 +143,7 @@ struct PthreadAttrPrivate {
     bool _createSuspended = false;
     KernelCpumask _affinity = ~KernelCpumask{0};
     bool _affinityExplicit = false;
-    std::size_t _guardsize = 0x4000;
+    std::size_t _guardsize = GUEST_DEFAULT_GUARD_SIZE;
     int _solosched = 0;
     int _scope = GUEST_SCOPE_SYSTEM;
 };
@@ -172,7 +175,9 @@ struct PthreadPrivate {
     std::atomic<bool> explicitAffinity{false};
     std::atomic<int> priority{DEFAULT_THREAD_PRIORITY};
     int scope = GUEST_SCOPE_SYSTEM;
+    std::size_t guardSize = GUEST_DEFAULT_GUARD_SIZE;
     int cpuClockThread = 0;
+    bool cpuClockRetired = false;
     std::atomic<bool> initialThread{false};
 #ifndef _WIN32
 #ifdef __APPLE__
@@ -208,6 +213,8 @@ struct PthreadPrivate {
 
     explicit PthreadPrivate(const PthreadAttrPrivate* attr = nullptr);
     ~PthreadPrivate();
+    static void* operator new(std::size_t bytes);
+    static void operator delete(void* pointer) noexcept;
     PthreadPrivate(const PthreadPrivate&) = delete;
     PthreadPrivate& operator=(const PthreadPrivate&) = delete;
 };
@@ -226,6 +233,7 @@ bool ReplaceGuestThreadStack(std::uintptr_t start, std::size_t bytes, bool readW
 #endif
 int GuestThreadCpuClockId(const PthreadPrivate* thread);
 bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos);
+bool GuestProcessCpuTimes_nid_no_patch(std::uint64_t* userNanos, std::uint64_t* systemNanos);
 bool SetLiveGuestThreadsAffinity(KernelCpumask mask);
 KernelCpumask LiveGuestThreadsAffinity();
 KernelCpumask GuestProcessCpusetAffinity();
@@ -235,6 +243,7 @@ GuestCpusetTarget FindGuestCpuset(std::int64_t id);
 bool GuestThreadIsLive(const PthreadPrivate* thread);
 std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& thread);
 std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread);
+std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread);
 extern "C" int ResumeGuestThread_nid_no_patch(PthreadPrivate* thread);
 #ifdef _WIN32
 extern "C" void DeliverPendingException_nid_no_patch(PthreadPrivate* thread);
@@ -252,6 +261,7 @@ struct LiveGuestThreadName {
 std::vector<LiveGuestThreadName> LiveGuestThreadNames();
 bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& mask);
 bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& priority);
+bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority);
 int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask);
 void ApplyHostThreadPriority(PthreadPrivate* thread, int priority);
 extern "C" std::size_t GetDefaultStackSize_nid_no_patch();

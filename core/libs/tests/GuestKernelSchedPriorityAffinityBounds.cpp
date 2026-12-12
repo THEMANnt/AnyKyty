@@ -53,13 +53,17 @@ bool WaitFor(const std::atomic<bool>& value, std::chrono::steady_clock::duration
 int QueryGuestOutput(int kind, Pthread thread, void* destination) {
     if (kind == 0) return scePthreadGetprio(thread, static_cast<int*>(destination));
     if (kind == 1) return scePthreadGetaffinity(thread, static_cast<KernelCpumask*>(destination));
-    return scePthreadGetname(thread, static_cast<char*>(destination));
+    if (kind == 2) return scePthreadGetname(thread, static_cast<char*>(destination));
+    int policy = -1;
+    const int status = scePthreadGetschedparam(thread, &policy, static_cast<KernelSchedParam*>(destination));
+    if (status == 0) std::memcpy(static_cast<std::uint8_t*>(destination) + sizeof(KernelSchedParam), &policy, sizeof(policy));
+    return status;
 }
 
 void TestThreadGuestOutputsReleaseRegistry() {
     const Pthread thread = scePthreadSelf();
     Require(thread != nullptr);
-    for (int kind = 0; kind < 3; ++kind) {
+    for (int kind = 0; kind < 4; ++kind) {
         std::array<std::uint64_t, 8> firstOutput{};
         std::array<std::uint64_t, 8> secondOutput{};
         guestOutputAddress.store(reinterpret_cast<std::uintptr_t>(firstOutput.data()));
@@ -90,7 +94,7 @@ void TestThreadGuestOutputsReleaseRegistry() {
         Require(registryFree);
         Require(std::memcmp(firstOutput.data(), secondOutput.data(), firstOutput.size() * sizeof(firstOutput[0])) == 0);
     }
-    std::printf("thread registry during guest outputs: priority, affinity and name released the lock before host writes\n");
+    std::printf("thread registry during guest outputs: priority, affinity, name and schedparam released the lock before host writes\n");
 }
 
 void TestThreadPriorityBounds() {
@@ -356,6 +360,10 @@ void TestPthreadAttrSchedulingBounds() {
     KernelSchedParam readBack{};
     Require(scePthreadAttrGetschedparam(&attr, &readBack) == 0);
     Require(readBack.sched_priority == 620);
+    readBack = {};
+    Require(pthread_attr_getschedparam_nid_postfix(&attr, &readBack) == 0);
+    Require(readBack.sched_priority == 620);
+    Require(pthread_attr_getschedparam_nid_postfix(&attr, reinterpret_cast<KernelSchedParam*>(0x10)) == PosixEfault);
 
     Require(scePthreadAttrDestroy(&attr) == 0);
 }
