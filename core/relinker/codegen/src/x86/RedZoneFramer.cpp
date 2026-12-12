@@ -1,5 +1,6 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/CodegenException.hpp>
+#include <codegen/IInstructionScanner.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
@@ -624,6 +625,7 @@ std::optional<std::vector<RedZoneFunction>> liveRedZoneSpans(const std::uint8_t*
         const auto& use = insn.Use;
         if (use.RegisterRsp || (use.RspBased && (use.Indexed || use.Address))) return std::nullopt;
         if (use.RspBased && use.RspDisp < 0) mark(k);
+        if (insn.Length == 1 && code[0] == 0xcc) for (std::size_t j = k; j < body.size(); ++j) mark(j);
         bool leaves = false;
         if (flow == ControlFlowKind::Sequential || flow == ControlFlowKind::ConditionalBranch || flow == ControlFlowKind::Trap) {
             if (k + 1 < body.size() && body[k + 1].Offset == insn.Offset + insn.Length) predecessors[k + 1].push_back(k);
@@ -721,6 +723,7 @@ void frameSegment(
     const std::vector<std::uint8_t>& fileBytes,
     const Domain::ProgramHeader& ph,
     const std::vector<RedZoneFunction>& functions,
+    const std::vector<Domain::CodeRange>& data,
     const std::vector<TrampolineSite>& existing,
     std::vector<TrampolineSite>& sites,
     std::vector<RedZoneDisplacement>& displacements,
@@ -733,6 +736,36 @@ void frameSegment(
     if (segOffset > fileBytes.size() || segSize > fileBytes.size() - segOffset) return;
     const auto* seg = fileBytes.data() + segOffset;
     const X64InstructionDecoder decoder;
+
+    const auto inSegment = [&](const std::uint64_t begin, const std::uint64_t end) -> std::optional<Domain::CodeRange> {
+        if (end <= begin || end <= ph.MappedAddress || (begin >= ph.MappedAddress && begin - ph.MappedAddress >= segSize)) return std::nullopt;
+        return Domain::CodeRange{std::max(begin, ph.MappedAddress) - ph.MappedAddress, std::min<std::uint64_t>(end - ph.MappedAddress, segSize)};
+    };
+    std::vector<Domain::CodeRange> functionRanges;
+    for (const auto& function : functions)
+        if (const auto range = inSegment(function.Begin, function.End)) functionRanges.push_back(*range);
+    functionRanges = MergeCodeRanges(std::move(functionRanges));
+    std::vector<Domain::CodeRange> dataRanges;
+    for (const auto& range : data)
+        if (const auto inside = inSegment(range.Begin, range.End)) dataRanges.push_back(*inside);
+    dataRanges = MergeCodeRanges(std::move(dataRanges));
+    const auto byBegin = [](const std::uint64_t offset, const Domain::CodeRange& range) { return offset < range.Begin; };
+    const auto byEnd = [](const std::uint64_t offset, const Domain::CodeRange& range) { return offset < range.End; };
+    std::vector<Domain::CodeRange> codeRanges;
+    for (const auto& range : functionRanges) {
+        auto begin = range.Begin;
+        for (auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd); table != dataRanges.end() && table->Begin < range.End; ++table) {
+            if (begin < table->Begin) codeRanges.push_back({begin, table->Begin});
+            begin = std::max(begin, table->End);
+        }
+        if (begin < range.End) codeRanges.push_back({begin, range.End});
+    }
+    if (codeRanges.empty()) return;
+    const auto inFunction = [&](const std::size_t offset) {
+        const auto range = std::upper_bound(functionRanges.begin(), functionRanges.end(), offset, byBegin);
+        return range != functionRanges.begin() && offset < std::prev(range)->End;
+    };
+
     std::vector<std::uint64_t> functionBegins;
     functionBegins.reserve(functions.size());
     for (const auto& function : functions) functionBegins.push_back(function.Begin);
@@ -743,14 +776,45 @@ void frameSegment(
         if (offset < segSize) targetBits[offset >> 6] |= (std::uint64_t{1} << (offset & 63));
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;
-    scanDecoded(decoder, seg, segSize, mightBeDirectBranchOrJump, [&](const std::size_t offset, const DecodedInstructionInfo& info) {
+    const auto addTarget = [&](const std::size_t at, const DecodedInstructionInfo& info) {
         if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) return;
-        const auto target = static_cast<std::int64_t>(offset + info.Length) + info.BranchDisp;
-        if (target >= 0 && static_cast<std::size_t>(target) < segSize) {
+        const auto target = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
+        if (target >= 0 && static_cast<std::size_t>(target) < segSize && inFunction(static_cast<std::size_t>(target))) {
             markTarget(static_cast<std::size_t>(target));
-            edges.emplace_back(static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(offset));
+            edges.emplace_back(static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(at));
         }
-    });
+    };
+    if (codeRanges.size() == 1 && codeRanges[0].Begin == 0 && codeRanges[0].End == segSize && dataRanges.empty()) {
+        scanDecoded(decoder, seg, segSize, mightBeDirectBranchOrJump, addTarget);
+    } else {
+        const std::vector<std::uint8_t> segBytes(seg, seg + segSize);
+        std::size_t decodedTo = 0;
+        std::set<std::size_t> decodedGaps;
+        const auto decodeEveryOffset = [&](const std::size_t from) {
+            const auto next = std::upper_bound(codeRanges.begin(), codeRanges.end(), from, byBegin);
+            const auto gap = next == codeRanges.begin() ? std::size_t{0} : static_cast<std::size_t>(std::prev(next)->End);
+            if (!decodedGaps.insert(gap).second) return;
+            const auto gapEnd = next == codeRanges.end() ? segSize : static_cast<std::size_t>(next->Begin);
+            for (auto at = gap; at < gapEnd; ++at) {
+                try {
+                    addTarget(at, decoder.DecodeInstruction(seg + at, segSize - at));
+                } catch (const CodegenException&) {
+                }
+            }
+        };
+        MakeInstructionScanner({}, codeRanges)->VisitCodeSection(segBytes, 0, segSize, [&](const InstructionMatch& match) {
+            const auto at = static_cast<std::size_t>(match.Offset);
+            if (at > decodedTo) decodeEveryOffset(decodedTo);
+            addTarget(at, decoder.DecodeInstruction(seg + at, match.Length));
+            decodedTo = at + match.Length;
+        });
+        if (decodedTo < segSize) decodeEveryOffset(decodedTo);
+        for (const auto& range : dataRanges) decodeEveryOffset(static_cast<std::size_t>(range.Begin));
+    }
+    const auto dataStart = [&](const std::size_t begin, const std::size_t end) {
+        const auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd);
+        return table == dataRanges.end() || table->Begin >= end ? end : static_cast<std::size_t>(std::max<std::uint64_t>(table->Begin, begin));
+    };
     std::sort(edges.begin(), edges.end());
     struct ExistingTaken {
         std::size_t Begin;
@@ -764,7 +828,7 @@ void frameSegment(
     std::vector<ExistingTaken> existingTaken;
     for (std::size_t index = 0; index < existing.size(); ++index) {
         const auto& site = existing[index];
-        if (site.Address < ph.MappedAddress || site.Address >= ph.MappedAddress + segSize) continue;
+        if (site.Address < ph.MappedAddress || site.Address - ph.MappedAddress >= segSize) continue;
         const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
         const auto end = at + site.Length;
         existingTaken.push_back({at, end, index});
@@ -864,7 +928,8 @@ void frameSegment(
     for (const auto& function : functions) {
         if (function.Begin < ph.MappedAddress || function.End <= function.Begin || function.End - ph.MappedAddress > segSize) continue;
         const auto start = static_cast<std::size_t>(function.Begin - ph.MappedAddress);
-        const auto limit = static_cast<std::size_t>(function.End - ph.MappedAddress);
+        const auto fdeEnd = static_cast<std::size_t>(function.End - ph.MappedAddress);
+        const auto limit = dataStart(start, fdeEnd);
         const auto nextSpan = std::upper_bound(functionBegins.begin(), functionBegins.end(), function.Begin);
         const auto nextLimit = nextSpan == functionBegins.end() ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(*nextSpan - ph.MappedAddress);
         ++report.Functions;
@@ -882,11 +947,11 @@ void frameSegment(
         code.resize(code.size() + 15, 0xcc);
         bool invalid = false;
         bool collecting = true;
-        for (std::size_t offset = 0; offset < code.size();) {
+        for (std::size_t offset = 0; start + offset < limit;) {
             const auto address = start + offset;
             const auto* cursor = code.data() + offset;
             const auto available = code.size() - offset;
-            collecting = collecting && address < limit && code[offset] != 0xcc;
+            collecting = collecting && address < limit && (code[offset] != 0xcc || !std::all_of(seg + address, seg + limit, [](const std::uint8_t b) { return b == 0xcc; }));
             DecodedInstructionInfo info{};
             try {
                 if (!collecting) {
@@ -1380,7 +1445,7 @@ void frameSegment(
             std::vector<std::size_t> leaves;
             std::size_t leaveExitCount = 0;
             std::int64_t frameBeforeCall = static_cast<std::int64_t>(8 * pushed.size());
-            const char* reason = nullptr;
+            const char* reason = limit != fdeEnd ? "data inside the function" : nullptr;
             std::vector<ExitSite> exits;
             std::map<std::size_t, std::pair<std::size_t, std::vector<std::uint8_t>>> moves;
             std::vector<std::size_t> stubbed;
@@ -1771,12 +1836,12 @@ void frameSegment(
                     stub.Begin = prior.Offset;
                     stub.First = j;
                 }
-                if (stub.End - stub.Begin < kJumpBytes || targetInside(stub.Begin, stub.End) || overlapsSite(stub.Begin, stub.End) || overlapsExisting(stub.Begin, stub.End)) reason = "rsp operand that cannot move and has no room for a stub";
+                if (stub.First > k || stub.Last <= k || stub.End - stub.Begin < kJumpBytes || targetInside(stub.Begin, stub.End) || overlapsSite(stub.Begin, stub.End) || overlapsExisting(stub.Begin, stub.End)) reason = "rsp operand that cannot move and has no room for a stub";
                 else stubs.push_back(std::move(stub));
             }
             if (reason == nullptr && enteredFromOutside(start + 1, static_cast<std::size_t>(bodyEnd))) reason = "entered from outside its start";
             if (reason != nullptr) {
-                if (!leaf) {
+                if (!leaf || limit != fdeEnd) {
                     skip(reason);
                     break;
                 }
@@ -1786,7 +1851,7 @@ void frameSegment(
                 }
                 const auto relocation = relocate();
                 if (relocation == nullptr) break;
-                skip(relocation, reason);
+                skip(relocation, firstReason != nullptr ? firstReason : reason);
                 break;
             }
             for (const auto& stub : stubs)
@@ -1877,8 +1942,11 @@ void measureUncovered(const std::vector<std::uint8_t>& fileBytes, const Domain::
     const auto* seg = fileBytes.data() + segOffset;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
     for (const auto& function : functions) {
-        if (function.End <= ph.MappedAddress || function.Begin >= ph.MappedAddress + segSize) continue;
-        spans.emplace_back(static_cast<std::size_t>(std::max(function.Begin, ph.MappedAddress) - ph.MappedAddress), static_cast<std::size_t>(std::min<std::uint64_t>(function.End, ph.MappedAddress + segSize) - ph.MappedAddress));
+        if (function.End <= ph.MappedAddress || (function.Begin >= ph.MappedAddress && function.Begin - ph.MappedAddress >= segSize)) continue;
+        spans.emplace_back(
+            function.Begin <= ph.MappedAddress ? std::size_t{0} : static_cast<std::size_t>(function.Begin - ph.MappedAddress),
+            static_cast<std::size_t>(std::min<std::uint64_t>(function.End - ph.MappedAddress, segSize))
+        );
     }
     std::sort(spans.begin(), spans.end());
     const X64InstructionDecoder decoder;
@@ -1940,8 +2008,11 @@ std::vector<RedZoneFunction> SplitUncoveredCode(const std::vector<std::uint8_t>&
         };
         std::vector<std::pair<std::size_t, std::size_t>> spans;
         for (const auto& function : functions) {
-            if (function.End <= ph.MappedAddress || function.Begin >= ph.MappedAddress + segSize) continue;
-            spans.emplace_back(static_cast<std::size_t>(std::max(function.Begin, ph.MappedAddress) - ph.MappedAddress), static_cast<std::size_t>(std::min<std::uint64_t>(function.End, ph.MappedAddress + segSize) - ph.MappedAddress));
+            if (function.End <= ph.MappedAddress || (function.Begin >= ph.MappedAddress && function.Begin - ph.MappedAddress >= segSize)) continue;
+            spans.emplace_back(
+                function.Begin <= ph.MappedAddress ? std::size_t{0} : static_cast<std::size_t>(function.Begin - ph.MappedAddress),
+                static_cast<std::size_t>(std::min<std::uint64_t>(function.End - ph.MappedAddress, segSize))
+            );
         }
         std::sort(spans.begin(), spans.end());
         const auto gap = [&](const std::size_t begin, const std::size_t end) {
@@ -2036,11 +2107,12 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     RedZoneFrameReport& report,
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::ProgramHeader>& loadSegments,
-    const std::map<std::uint64_t, std::uint64_t>& relativeAddends
+    const std::map<std::uint64_t, std::uint64_t>& relativeAddends,
+    const std::vector<Domain::CodeRange>& data
 ) {
     std::vector<TrampolineSite> sites;
     for (const auto& ph : codeSegments) {
-        frameSegment(fileBytes, ph, functions, existing, sites, displacements, report, loadSegments, relativeAddends);
+        frameSegment(fileBytes, ph, functions, data, existing, sites, displacements, report, loadSegments, relativeAddends);
         measureUncovered(fileBytes, ph, functions, report);
     }
     return sites;
