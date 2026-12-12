@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -105,6 +106,8 @@ struct KernelSemaPrivate {
     WaiterQueue queue;
     std::uint64_t cancelGeneration = 0;
 };
+
+std::shared_ptr<KernelSemaPrivate> KernelSemaObjectForTests_nid_no_patch(KernelSema handle);
 
 extern "C" {
 
