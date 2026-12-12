@@ -2,7 +2,9 @@
 #define CORE_LIBS_PRX_LIBSCEOPUSDEC_INCLUDE_OPUSDECODER_HPP
 
 #include "prx/libc/include/General.hpp"
+#include <type_traits>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include <opus.h>
+#include <opus_multistream.h>
 
 namespace {
 
@@ -41,11 +44,18 @@ public:
 
     int Terminate(const std::uint32_t* context) {
         if (!context) fail("null context");
+        std::uint32_t id = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&id, context, sizeof(id));
+        errno = savedErrno;
+        if (!copied) fail("unreadable context");
         std::lock_guard lock(mutex);
-        if (!contexts.contains(*context)) fail("unknown context");
+        if (!contexts.contains(id)) fail("unknown context");
         for (const auto& [state, decoder] : decoders)
-            if (decoder->context == *context) fail("termination with live decoders is not implemented");
-        contexts.erase(*context);
+            if (decoder->context == id) fail("termination with live decoders is not implemented");
+        for (const auto& [state, decoder] : multistreamDecoders)
+            if (decoder->context == id) NotImplemented_nid_no_patch(__func__);
+        contexts.erase(id);
         return 0;
     }
 
@@ -74,43 +84,76 @@ public:
         return 0;
     }
 
-    int Decode(void* state, const std::uint8_t* data, int bytes, std::int16_t* pcm, int capacity) {
+    int Create(void* state, int sampleRate, int channels) {
         if (!state) return error(0);
-        if (bytes != 0 && !data) return error(6);
-        if (bytes < 0) return error(7);
-        if (!pcm) return error(8);
-        if (capacity < 0) return error(9);
-        const std::shared_ptr<Decoder> decoder = AcquireDecoder(state);
-        if (!decoder) return error(1);
-        std::lock_guard decoderLock(decoder->decoderMutex);
-        const int outputBytes = DecodeToScratch(*decoder, data, bytes, capacity);
-        std::memcpy(pcm, decoder->pcmScratch.data(), static_cast<std::size_t>(outputBytes));
-        return outputBytes;
+        std::uint32_t context = 0;
+        {
+            std::lock_guard lock(mutex);
+            if (moduleContext == 0) {
+                if (nextContext == 0) fail("context identifiers exhausted");
+                moduleContext = nextContext++;
+                contexts.emplace(moduleContext, nullptr);
+            }
+            context = moduleContext;
+        }
+        return CreateEx(&context, state, sampleRate, channels);
     }
 
-    int DecodeFloat(void* state, const std::uint8_t* data, int bytes, void* pcm, int capacity) {
+    template <typename Sample>
+    int Decode(void* state, const std::uint8_t* data, int bytes, Sample* pcm, int capacity) {
         if (!state) return error(0);
         if (bytes != 0 && !data) return error(6);
         if (bytes < 0) return error(7);
         if (!pcm) return error(8);
         if (capacity < 0) return error(9);
-        const std::shared_ptr<Decoder> decoder = AcquireDecoder(state);
-        if (!decoder) return error(1);
-        std::lock_guard decoderLock(decoder->decoderMutex);
-        const int maxPcm16Bytes = (capacity / 4) * 2;
-        const int outputBytes = DecodeToScratch(*decoder, data, bytes, maxPcm16Bytes);
-        const auto count = static_cast<std::size_t>(outputBytes / 2);
-        const std::int16_t* source = decoder->pcmScratch.data();
-        auto* output = static_cast<std::uint8_t*>(pcm);
-        constexpr double positiveScale = 1.0 / 32767.0;
-        constexpr double negativeScale = 1.0 / 32768.0;
-        for (std::size_t index = 0; index < count; ++index) {
-            const std::int16_t sample = source[index];
-            const double scale = sample > 0 ? positiveScale : negativeScale;
-            const float value = static_cast<float>(static_cast<double>(sample) * scale);
-            std::memcpy(output + index * 4, &value, 4);
+        const std::shared_ptr<Decoder> decoderPtr = AcquireEntry(decoders, state);
+        if (!decoderPtr) return error(1);
+        std::lock_guard decoderLock(decoderPtr->decoderMutex);
+        auto& decoder = *decoderPtr;
+        if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
+        const int frameBytes = decoder.channels * static_cast<int>(sizeof(Sample));
+        const auto decode = [&decoder](const std::uint8_t* packet, int length, Sample* output, int frames) {
+            if constexpr (std::is_same_v<Sample, float>) {
+                return opus_decode_float(decoder.codec.get(), packet, length, output, frames, 0);
+            } else {
+                return opus_decode(decoder.codec.get(), packet, length, output, frames, 0);
+            }
+        };
+        int samples;
+        auto& decoded = ScratchBuffer<Sample>(decoder);
+        if (bytes == 0) {
+            const int plcFrameSamples = decoder.sampleRate / 400;
+            opus_int32 lastDuration = 0;
+            if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_LAST_PACKET_DURATION(&lastDuration)) != OPUS_OK) fail("libopus did not report the last packet duration");
+            if (lastDuration == 0) lastDuration = decoder.sampleRate / 50;
+            const int fittingSamples = capacity / frameBytes;
+            samples = std::min(static_cast<int>(lastDuration), fittingSamples);
+            samples -= samples % plcFrameSamples;
+            if (samples == 0) fail("PCM buffer is too small");
+            const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
+            if (decoded.size() < requiredSamples) decoded.resize(requiredSamples);
+            samples = decode(nullptr, 0, decoded.data(), samples);
+            if (samples < 0) fail("libopus rejected the packet loss concealment duration");
+        } else {
+            if (celtOnly && (data[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
+            samples = opus_packet_get_nb_samples(data, bytes, decoder.sampleRate);
+            if (samples <= 0) fail("invalid packet duration");
+            const int outputBytes = samples * frameBytes;
+            if (capacity < outputBytes) fail("PCM buffer is too small");
+            const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
+            if (decoded.size() < requiredSamples) decoded.resize(requiredSamples);
+            const int result = decode(data, bytes, decoded.data(), samples);
+            if (result < 0) fail("libopus rejected the packet");
+            if (result != samples) fail("unexpected libopus PCM duration");
         }
-        return outputBytes * 2;
+        const int outputBytes = samples * frameBytes;
+        if (capacity < outputBytes) fail("PCM buffer is too small");
+        opus_uint32 range = 0;
+        if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
+        decoder.finalRange = range;
+        decoder.decoded = true;
+        std::memcpy(pcm, decoded.data(), static_cast<std::size_t>(outputBytes));
+        return outputBytes;
     }
 
     struct CtlArguments {
@@ -143,7 +186,7 @@ public:
 
     int Ctl(void* state, int request, const CtlArguments& arguments) {
         if (!state) return error(0);
-        const std::shared_ptr<Decoder> decoderPtr = AcquireDecoder(state);
+        const std::shared_ptr<Decoder> decoderPtr = AcquireEntry(decoders, state);
         if (!decoderPtr) return error(1);
         std::lock_guard decoderLock(decoderPtr->decoderMutex);
         auto& decoder = *decoderPtr;
@@ -180,7 +223,7 @@ public:
         case -1: {
             auto* second = arguments.second;
             if (!output || !second) return error(13);
-            if (decoder.decoded) fail("the AJM result words of the last batch are not modelled");
+            if (decoder.decoded) NotImplemented_nid_no_patch(__func__);
             *output = 0;
             *second = 0;
             return 0;
@@ -205,14 +248,197 @@ public:
 
     int Destroy(void* state) {
         if (!state) return error(0);
-        std::shared_ptr<Decoder> retired;
+        std::lock_guard lock(mutex);
+        if (decoders.erase(state) == 0) return error(1);
+        return 0;
+    }
+
+    int CreateMultistreamEx(const std::uint32_t* context, void* state, int sampleRate, int channels, std::uint32_t, int streams, int coupledStreams) {
+        if (!context || !state) return error(0);
+        if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
+        if (channels < 1 || channels > 12) return error(3);
+        if (streams < 1 || streams > 12) return error(0x16);
+        if (coupledStreams < 0 || coupledStreams > streams) return error(0x17);
+        if (streams + coupledStreams > 12) return error(3);
+        std::uint32_t contextId = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&contextId, context, sizeof(contextId));
+        errno = savedErrno;
+        if (!copied) return error(0);
+        std::lock_guard lock(mutex);
+        if (!contexts.contains(contextId)) fail("unknown context");
+        if (multistreamDecoders.contains(state)) fail("state already owns a decoder");
+        if (channels > 2 || streams != 1 || coupledStreams != channels - 1) NotImplemented_nid_no_patch(__func__);
+        unsigned char mapping[2]{0u, 1u};
+        auto decoder = std::make_shared<MultistreamDecoder>();
+        decoder->context = contextId;
+        decoder->channels = channels;
+        decoder->sampleRate = sampleRate;
+        int opusError = OPUS_OK;
+        decoder->codec.reset(opus_multistream_decoder_create(sampleRate, channels, streams, coupledStreams, mapping, &opusError));
+        if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
+        if (!decoder->codec || opusError != OPUS_OK) fail("cannot create libopus multistream decoder");
+        multistreamDecoders.emplace(state, std::move(decoder));
+        return 0;
+    }
+
+    int CreateMultistream(void* state, int sampleRate, int channels, std::uint32_t argument4, int streams, int coupledStreams) {
+        if (!state) return error(0);
+        if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
+        if (channels < 1 || channels > 12) return error(3);
+        if (streams < 1 || streams > 12) return error(0x16);
+        if (coupledStreams < 0 || coupledStreams > streams) return error(0x17);
+        if (streams + coupledStreams > 12) return error(3);
+        std::uint32_t contextId = 0;
         {
             std::lock_guard lock(mutex);
-            const auto found = decoders.find(state);
-            if (found == decoders.end()) return error(1);
-            retired = std::move(found->second);
-            decoders.erase(found);
+            if (moduleContext == 0) {
+                if (nextContext == 0) fail("context identifiers exhausted");
+                moduleContext = nextContext++;
+                contexts.emplace(moduleContext, nullptr);
+            }
+            contextId = moduleContext;
         }
+        return CreateMultistreamEx(&contextId, state, sampleRate, channels, argument4, streams, coupledStreams);
+    }
+
+    int DecodeMultistream(void* state, const void* data, std::uint32_t bytes, void* pcm, int capacity, bool asFloat) {
+        if (!state) return error(0);
+        if (bytes != 0 && !data) return error(6);
+        if (bytes > 0x1f4bu) return error(7);
+        if (!pcm) return error(8);
+        if (capacity <= 0) return error(9);
+        std::array<std::uint8_t, 0x1f4bu> packet;
+        if (bytes != 0) {
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(packet.data(), data, bytes);
+            errno = savedErrno;
+            if (!copied) return error(6);
+        }
+        const std::shared_ptr<MultistreamDecoder> decoderPtr = AcquireEntry(multistreamDecoders, state);
+        if (!decoderPtr) return error(1);
+        std::lock_guard decoderLock(decoderPtr->decoderMutex);
+        auto& decoder = *decoderPtr;
+        if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
+        const int sampleBytes = asFloat ? static_cast<int>(sizeof(float)) : static_cast<int>(sizeof(std::int16_t));
+        const int frameBytes = decoder.channels * sampleBytes;
+        const int maxFrameSamples = capacity / frameBytes;
+        if (maxFrameSamples <= 0) fail("PCM buffer is too small");
+        int samples = 0;
+        if (bytes == 0) {
+            const int plcFrameSamples = decoder.sampleRate / 400;
+            opus_int32 lastDuration = 0;
+            if (opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_GET_LAST_PACKET_DURATION(&lastDuration)) != OPUS_OK) fail("libopus did not report the last packet duration");
+            if (lastDuration == 0) lastDuration = decoder.sampleRate / 50;
+            samples = std::min(static_cast<int>(lastDuration), maxFrameSamples);
+            samples -= samples % plcFrameSamples;
+            if (samples == 0) fail("PCM buffer is too small");
+        } else {
+            const int maxOpusFrameSamples = (decoder.sampleRate / 25) * 3;
+            samples = std::min(maxFrameSamples, maxOpusFrameSamples);
+        }
+        int decodedSamples = 0;
+        const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
+        const void* outputPtr = nullptr;
+        if (asFloat) {
+            if (decoder.floatScratch.size() < requiredSamples) decoder.floatScratch.resize(requiredSamples);
+            decodedSamples = opus_multistream_decode_float(
+                decoder.codec.get(), bytes == 0 ? nullptr : packet.data(), static_cast<opus_int32>(bytes), decoder.floatScratch.data(), samples, 0);
+            if (decodedSamples < 0) fail("libopus rejected the multistream packet");
+            outputPtr = decoder.floatScratch.data();
+        } else {
+            if (decoder.pcmScratch.size() < requiredSamples) decoder.pcmScratch.resize(requiredSamples);
+            decodedSamples = opus_multistream_decode(
+                decoder.codec.get(), bytes == 0 ? nullptr : packet.data(), static_cast<opus_int32>(bytes), decoder.pcmScratch.data(), samples, 0);
+            if (decodedSamples < 0) fail("libopus rejected the multistream packet");
+            outputPtr = decoder.pcmScratch.data();
+        }
+        const std::size_t outBytes = static_cast<std::size_t>(decodedSamples) * static_cast<std::size_t>(frameBytes);
+        opus_uint32 range = 0;
+        if (opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
+        decoder.finalRange = range;
+        decoder.decoded = true;
+        const int savedErrno = errno;
+        const bool copiedOut = GuestCopyOut_nid_no_patch(pcm, outputPtr, outBytes);
+        errno = savedErrno;
+        if (!copiedOut) return error(8);
+        return static_cast<int>(outBytes);
+    }
+
+    int CtlMultistream(void* state, int request, const CtlArguments& arguments) {
+        if (!state) return error(0);
+        const std::shared_ptr<MultistreamDecoder> decoderPtr = AcquireEntry(multistreamDecoders, state);
+        if (!decoderPtr) return error(1);
+        std::lock_guard decoderLock(decoderPtr->decoderMutex);
+        auto& decoder = *decoderPtr;
+        const auto value = arguments.value;
+        auto* output = arguments.output;
+        const auto get = [&](std::int32_t current) {
+            if (!output) return error(13);
+            const int savedErrno = errno;
+            const bool copied = GuestCopyOut_nid_no_patch(output, &current, sizeof(current));
+            errno = savedErrno;
+            return copied ? 0 : error(13);
+        };
+        switch (request) {
+        case OPUS_RESET_STATE:
+            decoder.inbandFec = 0;
+            decoder.gain = 0;
+            decoder.unknownFlag = 0;
+            decoder.phaseInversionDisabled = 0;
+            decoder.finalRange = 0;
+            if (opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_RESET_STATE) != OPUS_OK) fail("libopus did not reset");
+            applyMultistream(decoder);
+            return 0;
+        case OPUS_GET_SAMPLE_RATE_REQUEST: return get(decoder.sampleRate);
+        case OPUS_GET_FINAL_RANGE_REQUEST: return get(static_cast<std::int32_t>(decoder.finalRange));
+        case OPUS_SET_GAIN_REQUEST:
+            if (value < -32768 || value > 32767) return error(12);
+            decoder.gain = value;
+            applyMultistream(decoder);
+            return 0;
+        case OPUS_GET_GAIN_REQUEST: return get(decoder.gain);
+        case OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST:
+            if (static_cast<std::uint32_t>(value) > 1) return error(27);
+            decoder.phaseInversionDisabled = value;
+            applyMultistream(decoder);
+            return 0;
+        case OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST: return get(decoder.phaseInversionDisabled);
+        case OPUS_SET_INBAND_FEC_REQUEST:
+            if (static_cast<std::uint32_t>(value) > 1) return error(16);
+            decoder.inbandFec = value;
+            return 0;
+        case OPUS_GET_INBAND_FEC_REQUEST: return get(decoder.inbandFec);
+        case unknownFlagSet:
+            if (static_cast<std::uint32_t>(value) > 1) return error(17);
+            decoder.unknownFlag = value;
+            return 0;
+        case unknownFlagGet: return get(decoder.unknownFlag);
+        case -1: {
+            auto* second = arguments.second;
+            if (!output || !second) return error(13);
+            if (decoder.decoded) NotImplemented_nid_no_patch(__func__);
+            const std::int32_t zero = 0;
+            const int savedErrno = errno;
+            const bool ok = GuestCopyOut_nid_no_patch(output, &zero, sizeof(zero)) && GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero));
+            errno = savedErrno;
+            return ok ? 0 : error(13);
+        }
+        }
+        return error(14);
+    }
+
+    int DestroyMultistream(void* state) {
+        if (!state) return error(0);
+        std::lock_guard lock(mutex);
+        if (multistreamDecoders.erase(state) == 0) return error(1);
+        return 0;
+    }
+
+    int CancelMultistream(void* state) {
+        if (!state) return error(0);
+        std::lock_guard lock(mutex);
+        if (!multistreamDecoders.contains(state)) return error(1);
         return 0;
     }
 
@@ -224,6 +450,7 @@ private:
         std::unique_ptr<OpusDecoder, void (*)(OpusDecoder*)> codec{nullptr, opus_decoder_destroy};
         std::mutex decoderMutex;
         std::vector<std::int16_t> pcmScratch;
+        std::vector<float> floatScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
         std::int32_t inbandFec = 0;
@@ -232,47 +459,33 @@ private:
         std::int32_t phaseInversionDisabled = 0;
     };
 
-    std::shared_ptr<Decoder> AcquireDecoder(void* state) {
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        return found == decoders.end() ? nullptr : found->second;
+    struct MultistreamDecoder {
+        std::uint32_t context;
+        int channels;
+        int sampleRate;
+        std::unique_ptr<OpusMSDecoder, void (*)(OpusMSDecoder*)> codec{nullptr, opus_multistream_decoder_destroy};
+        std::mutex decoderMutex;
+        std::vector<std::int16_t> pcmScratch;
+        std::vector<float> floatScratch;
+        std::uint32_t finalRange = 0;
+        bool decoded = false;
+        std::int32_t inbandFec = 0;
+        std::int32_t gain = 0;
+        std::int32_t unknownFlag = 0;
+        std::int32_t phaseInversionDisabled = 0;
+    };
+
+    template <typename Sample, typename TDecoder>
+    static std::vector<Sample>& ScratchBuffer(TDecoder& decoder) {
+        if constexpr (std::is_same_v<Sample, float>) return decoder.floatScratch;
+        else return decoder.pcmScratch;
     }
 
-    int DecodeToScratch(Decoder& decoder, const std::uint8_t* data, int bytes, int maxPcm16Bytes) {
-        if (decoder.unknownFlag != 0) fail("decoding with request 4050 set is not implemented");
-        int samples;
-        if (bytes == 0) {
-            const int plcFrameSamples = decoder.sampleRate / 400;
-            opus_int32 lastDuration = 0;
-            if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_LAST_PACKET_DURATION(&lastDuration)) != OPUS_OK) fail("libopus did not report the last packet duration");
-            if (lastDuration == 0) lastDuration = decoder.sampleRate / 50;
-            const int fittingSamples = maxPcm16Bytes / (decoder.channels * static_cast<int>(sizeof(std::int16_t)));
-            samples = std::min(static_cast<int>(lastDuration), fittingSamples);
-            samples -= samples % plcFrameSamples;
-            if (samples == 0) fail("PCM buffer is too small");
-            const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
-            if (decoder.pcmScratch.size() < requiredSamples) decoder.pcmScratch.resize(requiredSamples);
-            samples = opus_decode(decoder.codec.get(), nullptr, 0, decoder.pcmScratch.data(), samples, 0);
-            if (samples < 0) fail("libopus rejected the packet loss concealment duration");
-        } else {
-            if (celtOnly && (data[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
-            samples = opus_packet_get_nb_samples(data, bytes, decoder.sampleRate);
-            if (samples <= 0) fail("invalid packet duration");
-            const int outputBytes = samples * decoder.channels * static_cast<int>(sizeof(std::int16_t));
-            if (maxPcm16Bytes < outputBytes) fail("PCM buffer is too small");
-            const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
-            if (decoder.pcmScratch.size() < requiredSamples) decoder.pcmScratch.resize(requiredSamples);
-            const int result = opus_decode(decoder.codec.get(), data, bytes, decoder.pcmScratch.data(), samples, 0);
-            if (result < 0) fail("libopus rejected the packet");
-            if (result != samples) fail("unexpected libopus PCM duration");
-        }
-        const int outputBytes = samples * decoder.channels * static_cast<int>(sizeof(std::int16_t));
-        if (maxPcm16Bytes < outputBytes) fail("PCM buffer is too small");
-        opus_uint32 range = 0;
-        if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
-        decoder.finalRange = range;
-        decoder.decoded = true;
-        return outputBytes;
+    template <typename TMap>
+    auto AcquireEntry(const TMap& map, void* state) -> typename TMap::mapped_type {
+        std::lock_guard lock(mutex);
+        const auto found = map.find(state);
+        return found == map.end() ? nullptr : found->second;
     }
 
     static constexpr int unknownFlagSet = 4050;
@@ -283,7 +496,9 @@ private:
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
     std::unordered_map<void*, std::shared_ptr<Decoder>> decoders;
+    std::unordered_map<void*, std::shared_ptr<MultistreamDecoder>> multistreamDecoders;
     std::uint32_t nextContext = 1;
+    std::uint32_t moduleContext = 0;
 
     int error(std::uint32_t offset) const {
         return static_cast<int>((celtOnly ? 0x81400000u : 0x81740000u) + offset);
@@ -293,6 +508,12 @@ private:
         if (opus_decoder_ctl(decoder.codec.get(), OPUS_SET_GAIN(decoder.gain)) != OPUS_OK ||
             opus_decoder_ctl(decoder.codec.get(), OPUS_SET_PHASE_INVERSION_DISABLED(decoder.phaseInversionDisabled)) != OPUS_OK)
             fail("libopus rejected a decoder setting");
+    }
+
+    void applyMultistream(MultistreamDecoder& decoder) const {
+        if (opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_SET_GAIN(decoder.gain)) != OPUS_OK ||
+            opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_SET_PHASE_INVERSION_DISABLED(decoder.phaseInversionDisabled)) != OPUS_OK)
+            fail("libopus rejected a multistream decoder setting");
     }
 
     [[noreturn]] void fail(const char* message) const {
