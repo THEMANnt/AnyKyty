@@ -252,6 +252,8 @@ bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& sn
 #endif
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                ResourceSpecialization& specialization);
+bool MaterializeDirectResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                                ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 
 bool ImageTableSlotCompatible(const ImageResource& root, const DescriptorValue& descriptor);
 
