@@ -285,9 +285,12 @@ public:
         return true;
     }
 
+    bool StartAccepted(std::uint64_t startTime) const override {
+        return (duration == 0 || startTime <= duration) && (video.stream >= 0 || audio.stream >= 0);
+    }
+
     int Start(std::uint64_t startTime) override {
-        if (duration != 0 && startTime > duration) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-        if (video.stream < 0 && audio.stream < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+        if (!StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         if (remote) remote->Start();
         for (auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
@@ -559,7 +562,7 @@ private:
     }
 
     bool takeVideo(AvPlayerFrameInfoEx& info) {
-        if (!started || video.stream < 0 || speed < 0) return false;
+        if (!started || video.stream < 0 || speed < 0 || (reposition && reposition->announce)) return false;
         if (speed != NormalSpeed) dropLateAudio();
         auto& frames = video.frames;
         const bool synced = syncMode == SyncModeDefault;
@@ -588,7 +591,7 @@ private:
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
-        if (!started || paused || audio.stream < 0 || speed != NormalSpeed) return false;
+        if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
         auto& frames = audio.frames;
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty()) {
@@ -842,7 +845,8 @@ private:
                 seek(requested->target);
                 {
                     std::lock_guard lock(mutex);
-                    if (reposition == requested) reposition.reset();
+                    if (reposition != requested) continue;
+                    reposition.reset();
                     presentationClock.Rebase(static_cast<double>(requested->target));
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
@@ -873,7 +877,8 @@ private:
             }
             const int result = av_read_frame(format, packet);
             if (result < 0) {
-                if (result != AVERROR_EOF && !avio_feof(format->pb)) {
+                const int ioError = format->pb ? format->pb->error : 0;
+                if (result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF)) {
                     APS5_LOG_ERR("Could not read a packet: %d", result);
                     events.OnError();
                 } else if (looping) {

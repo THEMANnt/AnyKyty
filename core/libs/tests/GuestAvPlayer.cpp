@@ -1047,8 +1047,13 @@ void TestPlayback() {
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "resume event missing");
 
     Check(sceAvPlayerJumpToTime(player, 700) == 0, "jump failed");
+    Check(WaitFor([&] {
+        if (sceAvPlayerGetAudioData(player, &sound)) {
+            Check(sound.timestamp + 1024u * 1000u / SampleRate > 700, "pre-seek audio after a jump request");
+        }
+        return sceAvPlayerGetVideoDataEx(player, &frame) != 0;
+    }), "no frame after the jump");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
-    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after the jump");
     CheckVideoFrame(frame);
     Check(frame.timestamp >= 700 && frame.timestamp <= 767, "jump landed at " + std::to_string(frame.timestamp));
 
@@ -1235,8 +1240,14 @@ void TestExtendedExports() {
     AvPlayer::StartInfo startInfo{0, 700};
     Check(sceAvPlayerStartEx(player, &startInfo) == InvalidParams, "start accepted an invalid parameter size");
     startInfo.size = sizeof(startInfo);
+    startInfo.startTime = std::numeric_limits<std::uint64_t>::max();
+    Check(sceAvPlayerStartEx(player, &startInfo) == OperationFailed, "start accepted a position past the end");
+    Check(sceAvPlayerIsActive(player), "a refused start left the player inactive");
+    Check(sceAvPlayerJumpToTime(player, 0) == 0, "a refused start blocked a jump");
+    startInfo.startTime = 700;
     Check(sceAvPlayerStartEx(player, &startInfo) == 0, "extended start failed");
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "play event missing");
+    Check(!events.Seen(EventStop), "a refused start left a stop to send before play");
     AvPlayerFrameInfoEx frame{};
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after the extended start");
     CheckVideoFrame(frame);
