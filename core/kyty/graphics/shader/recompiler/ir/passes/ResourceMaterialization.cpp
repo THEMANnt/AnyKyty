@@ -203,6 +203,29 @@ std::atomic<bool> g_host_r8_srgb_views {true};
 std::atomic<bool> g_host_r8g8_srgb_views {true};
 
 bool SpecializationFail(std::string_view message) {
+	uint64_t hash = 14695981039346656037ull;
+	for (const char ch: message) {
+		hash ^= static_cast<uint8_t>(ch);
+		hash *= 1099511628211ull;
+	}
+	static thread_local std::array<uint64_t, 64> recent {};
+	static thread_local uint32_t                 recent_next = 0;
+	for (const uint64_t seen: recent) {
+		if (seen == hash) return false;
+	}
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> reported;
+	{
+		std::lock_guard lock(mutex);
+		if (reported.contains(hash)) {
+			recent[recent_next++ & 63u] = hash;
+			return false;
+		}
+		if (reported.size() < 4096u) {
+			reported.insert(hash);
+		}
+	}
+	recent[recent_next++ & 63u] = hash;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;

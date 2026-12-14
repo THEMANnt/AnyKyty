@@ -4956,46 +4956,62 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
                                     const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
                                     bool preserve_clear_content) {
 	auto&      image = m_slot_images[id];
+	const bool depth_only_clear = preserve_clear_content && image.info.IsDepth() && range.levelCount == 1 &&
+	                              range.aspectMask == vk::ImageAspectFlagBits::eDepth;
 	const bool already_clean_gpu =
-	    preserve_clear_content && !image.info.IsDepth() && image.IsGpuModified() &&
+	    preserve_clear_content && (!image.info.IsDepth() || depth_only_clear) && image.IsGpuModified() &&
 	    !image.IsBufferModified() && !image.IsCpuDirty();
+	const auto encode_clear = [&](const vk::ClearValue& clear) {
+		if (!depth_only_clear) return clear.color;
+		const std::array<uint32_t, 4> bits {std::bit_cast<uint32_t>(clear.depthStencil.depth)};
+		return vk::ClearColorValue {.uint32 = {bits}};
+	};
+	constexpr size_t MaxAppliedClears = 512;
 	bool keep_clear_content = false;
 	bool all_runs_applied   = false;
 	if (already_clean_gpu) {
+		const auto clear_compatible = [&](const Image::AppliedColorClear& prev, const vk::ClearColorValue& color) {
+			if (depth_only_clear) {
+				return prev.format == format && prev.color.uint32[0] == color.uint32[0];
+			}
+			return ColorClearCompatible(prev.format, prev.color, format, color);
+		};
 		const auto cv = image.ContentVersion();
 		if (image.applied_clears_version != cv) {
 			image.applied_clears.clear();
 			image.applied_clears_version = cv;
 		}
-		bool             conflict         = false;
-		constexpr size_t MaxAppliedClears = 512;
+		bool conflict = false;
 		for (const auto& run: runs) {
-			const uint32_t run_end = run.first + run.count;
+			const uint32_t run_end   = run.first + run.count;
+			const auto     run_color = encode_clear(run.clear);
 			for (const auto& prev: image.applied_clears) {
 				if (prev.level != range.baseMipLevel) continue;
 				const uint32_t prev_end = prev.first_layer + prev.layer_count;
 				if (run.first < prev_end && prev.first_layer < run_end &&
-				    !ColorClearCompatible(prev.format, prev.color, format, run.clear.color)) {
+				    !clear_compatible(prev, run_color)) {
 					conflict = true;
 					break;
 				}
 			}
 			if (conflict) break;
 		}
-		if (!conflict && image.applied_clears.size() + runs.size() <= MaxAppliedClears) {
-			keep_clear_content = true;
+		if (!conflict && (depth_only_clear || image.applied_clears.size() + runs.size() <= MaxAppliedClears)) {
+			keep_clear_content = !depth_only_clear;
 			all_runs_applied   = true;
 			for (const auto& run: runs) {
-				const bool exists = std::ranges::any_of(
+				const auto run_color = encode_clear(run.clear);
+				const bool exists    = std::ranges::any_of(
 				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
 					    return prev.level == range.baseMipLevel && prev.first_layer == run.first &&
-					           prev.layer_count == run.count &&
-					           ColorClearCompatible(prev.format, prev.color, format, run.clear.color);
+					           prev.layer_count == run.count && clear_compatible(prev, run_color);
 				    });
 				if (!exists) {
 					all_runs_applied = false;
-					image.applied_clears.push_back(
-					    {range.baseMipLevel, run.first, run.count, format, run.clear.color});
+					if (keep_clear_content) {
+						image.applied_clears.push_back(
+						    {range.baseMipLevel, run.first, run.count, format, run_color});
+					}
 				}
 			}
 		}
@@ -5106,6 +5122,16 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 	} else {
 		CommitGpuWrite(image);
+		if (depth_only_clear) {
+			image.applied_clears.clear();
+			image.applied_clears_version = image.ContentVersion();
+			if (runs.size() <= MaxAppliedClears) {
+				for (const auto& run: runs) {
+					image.applied_clears.push_back(
+					    {range.baseMipLevel, run.first, run.count, format, encode_clear(run.clear)});
+				}
+			}
+		}
 	}
 }
 

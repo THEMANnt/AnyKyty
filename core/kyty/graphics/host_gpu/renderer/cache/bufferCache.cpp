@@ -506,7 +506,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_null_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 16),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 256 * MiB, MemoryTelemetry::Kind::Staging),
-      m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
+      m_stream_buffer(graphics, scheduler,
+                      graphics.IsLowVramDiscreteGpu() ? MemoryUsage::Upload : MemoryUsage::Stream, 64 * MiB,
+                      graphics.IsLowVramDiscreteGpu() ? MemoryTelemetry::Kind::Stream : MemoryTelemetry::Kind::Buffer),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
@@ -2312,6 +2314,7 @@ bool BufferCache::HasUnimportedLayout(uint64_t mapping_epoch) const noexcept {
 
 uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion) {
 	m_host_view->Refresh(m_guest_mirror->Base(), m_guest_mirror->GuestSpan());
+	m_host_view->Publish();
 	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()};
 	if (layout == m_unimported_layout) return 0;
 	uint64_t bytes           = 0;

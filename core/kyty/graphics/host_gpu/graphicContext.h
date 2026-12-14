@@ -157,6 +157,20 @@ struct GraphicContext {
 
 	uint64_t driver_pipeline_bytes_override = 0;
 
+	[[nodiscard]] bool IsLowVramDiscreteGpu() const noexcept {
+		if (physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+			return false;
+		}
+		uint64_t largest_local = 0;
+		const auto& heaps = physical_device_memory_properties;
+		for (uint32_t heap = 0; heap < heaps.memoryHeapCount; heap++) {
+			if (heaps.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+				largest_local = std::max<uint64_t>(largest_local, heaps.memoryHeaps[heap].size);
+			}
+		}
+		return largest_local != 0 && largest_local <= (7ull << 30u);
+	}
+
 	[[nodiscard]] bool ImageCountsAgainstLocalBudget(const VulkanImage& image) const;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
