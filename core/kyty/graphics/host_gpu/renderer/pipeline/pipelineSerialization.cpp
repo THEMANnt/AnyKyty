@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/emulatorConfig.h"
@@ -988,6 +989,8 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			return kept;
 		}
 		m_program_cache.clear();
+		m_generic_graphics_stages.clear();
+		m_has_generic_graphics.store(false, std::memory_order_relaxed);
 		m_table_programs.clear();
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
@@ -1102,6 +1105,8 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	file.Close();
 	if (stream_read_failed) {
 		m_program_cache.clear();
+		m_generic_graphics_stages.clear();
+		m_has_generic_graphics.store(false, std::memory_order_relaxed);
 		m_table_programs.clear();
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
@@ -1243,6 +1248,11 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			program->second.modules.back().held_plan = program->second.resource_plan;
 			if (program->second.modules.back().info.bindings.generic_graphics) {
 				m_has_generic_graphics.store(true, std::memory_order_relaxed);
+				const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(program->first.stage);
+				if (RuntimeDescriptorSwitches(program->first.static_state).generic_graphics &&
+				    program->second.GenericModule(cursor) != nullptr) {
+					m_generic_graphics_stages.insert({program->first.stage, program->first.hash});
+				}
 			}
 			break;
 		}

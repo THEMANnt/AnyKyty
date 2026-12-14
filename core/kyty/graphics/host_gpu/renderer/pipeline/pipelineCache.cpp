@@ -1637,6 +1637,11 @@ void PipelineCache::AddedModule(const ProgramKey& key, const Program& program,
 void PipelineCache::CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module) {
 	if (module.info.bindings.generic_graphics) {
 		m_has_generic_graphics.store(true, std::memory_order_relaxed);
+		const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(key.stage);
+		if (RuntimeDescriptorSwitches(key.static_state).generic_graphics &&
+		    program.GenericModule(cursor) != nullptr) {
+			m_generic_graphics_stages.insert({key.stage, key.hash});
+		}
 	}
 	m_compiled[static_cast<size_t>(key.stage)]++;
 #if defined(ANYPS5_KYTY)
@@ -6272,14 +6277,8 @@ bool PipelineCache::HasGenericGraphicsFallback(const DrawRenderState& state) {
 	}
 	const ProgramLockGuard lock(m_program_lock);
 	const auto has_generic = [&](const ShaderModule* module) KYTY_REQUIRES(m_program_lock) {
-		if (module == nullptr || module->info.bindings.generic_graphics) return false;
-		const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module->info.stage);
-		for (const auto& [key, program]: m_program_cache) {
-			if (key.stage != module->info.stage || key.hash != module->info.shader_hash) continue;
-			if (!RuntimeDescriptorSwitches(key.static_state).generic_graphics) continue;
-			if (program.GenericModule(cursor) != nullptr) return true;
-		}
-		return false;
+		return module != nullptr && !module->info.bindings.generic_graphics &&
+		       m_generic_graphics_stages.contains({module->info.stage, module->info.shader_hash});
 	};
 	if (state.ps_active && has_generic(state.ps_input_info.stage.module)) {
 		return true;

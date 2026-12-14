@@ -252,6 +252,10 @@ struct PipelineCacheTestAccess {
 		program.modules.push_back(std::move(module));
 		auto [it, inserted] = cache.m_program_cache.emplace(key, std::move(program));
 		cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
+		const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(key.stage);
+		if (it->second.GenericModule(cursor) != nullptr) {
+			cache.m_generic_graphics_stages.insert({key.stage, key.hash});
+		}
 		return &it->second.modules.front();
 	}
 	static const ShaderModule* GetGenericGraphicsProgramUnlocked(
@@ -346,6 +350,10 @@ struct PipelineCacheTestAccess {
 		auto [it, inserted] = cache.m_program_cache.insert_or_assign(key, std::move(program));
 		if (generic_graphics) {
 			cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
+			const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(key.stage);
+			if (it->second.GenericModule(cursor) != nullptr) {
+				cache.m_generic_graphics_stages.insert({key.stage, key.hash});
+			}
 		}
 		return &it->second.modules.front();
 	}

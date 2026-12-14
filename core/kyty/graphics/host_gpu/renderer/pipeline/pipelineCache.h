@@ -909,6 +909,19 @@ private:
 		std::size_t operator()(const ProgramKey& key) const { return key.hash; }
 	};
 
+	struct GenericStageKey {
+		ShaderType stage {};
+		uint64_t   hash = 0;
+
+		bool operator==(const GenericStageKey&) const = default;
+	};
+
+	struct GenericStageKeyHash {
+		std::size_t operator()(const GenericStageKey& key) const noexcept {
+			return std::hash<uint64_t> {}(key.hash ^ (static_cast<uint64_t>(key.stage) * 0x9e3779b97f4a7c15ull));
+		}
+	};
+
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
 #if defined(ANYPS5_KYTY)
@@ -934,6 +947,7 @@ private:
 	bool                                   m_runtime_samplers KYTY_GUARDED_BY(m_program_lock) = false;
 	std::unordered_set<uint64_t>           m_runtime_sampler_logged KYTY_GUARDED_BY(m_program_lock);
 	std::unordered_set<uint64_t>           m_generic_unbound_logged KYTY_GUARDED_BY(m_program_lock);
+	std::unordered_set<GenericStageKey, GenericStageKeyHash> m_generic_graphics_stages KYTY_GUARDED_BY(m_program_lock);
 	std::atomic_bool                       m_has_generic_graphics {false};
 	bool                                   m_queue_only KYTY_GUARDED_BY(m_program_lock)      = false;
 	bool                                   m_queued KYTY_GUARDED_BY(m_program_lock)          = false;
@@ -1041,7 +1055,8 @@ private:
 	const ShaderModule* CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions  options,
 	                            ShaderRecompiler::TranslateResult translated,
-	                            uint32_t push_data_cursor, std::span<const uint32_t> code);
+	                            uint32_t push_data_cursor, std::span<const uint32_t> code)
+	    KYTY_REQUIRES(m_program_lock);
 	std::optional<ShaderModule> BuildModule(const ProgramKey& key, const ShaderRecompiler::CompileOptions& options,
 	                         ShaderRecompiler::TranslateResult                   translated,
 	                         const ShaderRecompiler::IR::ResourceSpecialization& specialization,
@@ -1051,8 +1066,9 @@ private:
 	void AddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                 const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
 	                 const ShaderRecompiler::CompileOptions& options,
-	                 std::span<const uint32_t> code, uint32_t push_data_cursor);
-	void CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module);
+	                 std::span<const uint32_t> code, uint32_t push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	void CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module)
+	    KYTY_REQUIRES(m_program_lock);
 	void PersistAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                        const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
 	                        const ShaderRecompiler::CompileOptions& options,
