@@ -144,7 +144,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 					}
 				}
 			}
-			if (usage == MemoryUsage::DeviceLocal && pure_local_types != 0) {
+			if (usage == MemoryUsage::DeviceLocal && pure_local_types != 0 && graphics.IsLowVramDiscreteGpu()) {
 				local_types = pure_local_types;
 			}
 			if (prefer_host) {
