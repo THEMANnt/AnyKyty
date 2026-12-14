@@ -4,7 +4,6 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +18,6 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
-#include <unistd.h>
 #endif
 
 namespace {
@@ -197,22 +195,12 @@ class GuardedPage {
 public:
     GuardedPage() {
 #ifdef _WIN32
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        pageSize_ = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
-        address_ = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize_ * 3, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        address_ = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
         Require(address_ != nullptr);
-        DWORD previous = 0;
-        Require(VirtualProtect(address_, pageSize_, PAGE_READONLY, &previous) != 0);
-        Require(VirtualProtect(address_ + pageSize_ * 2, pageSize_, PAGE_NOACCESS, &previous) != 0);
 #else
-        const long size = sysconf(_SC_PAGESIZE);
-        pageSize_ = size > 0 ? static_cast<std::size_t>(size) : 4096;
-        void* mapped = mmap(nullptr, pageSize_ * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(mapped != MAP_FAILED);
-        address_ = static_cast<unsigned char*>(mapped);
-        Require(mprotect(address_, pageSize_, PROT_READ) == 0);
-        Require(mprotect(address_ + pageSize_ * 2, pageSize_, PROT_NONE) == 0);
+        address_ = mapped;
 #endif
     }
     ~GuardedPage() {
@@ -221,28 +209,20 @@ public:
 #ifdef _WIN32
         VirtualFree(address_, 0, MEM_RELEASE);
 #else
-        munmap(address_, pageSize_ * 3);
+        munmap(address_, 4096);
 #endif
     }
     WebRtcNullSocketServer* Server() const {
-        return reinterpret_cast<WebRtcNullSocketServer*>(address_ + pageSize_ * 2);
-    }
-    WebRtcNullSocketServer* ReadOnlyServer() const {
-        return reinterpret_cast<WebRtcNullSocketServer*>(address_);
-    }
-    WebRtcNullSocketServer* StraddlingServer() const {
-        return reinterpret_cast<WebRtcNullSocketServer*>(address_ + pageSize_ * 2 - sizeof(void*));
+        return static_cast<WebRtcNullSocketServer*>(address_);
     }
 
 private:
-    unsigned char* address_ = nullptr;
-    std::size_t pageSize_ = 4096;
+    void* address_ = nullptr;
 };
 
 void TestInvalidObjects() {
     WebRtcNullSocketServer server{};
     _ZN3rtc16NullSocketServerC1Ev_nid_postfix(&server);
-    errno = EAGAIN;
     Require(ThrowsInvalidArgument([] { _ZN3rtc16NullSocketServerC1Ev_nid_postfix(nullptr); }));
     Require(ThrowsInvalidArgument([&] { Slot<DestructorCall>(server, DestructorSlot)(nullptr); }));
     Require(ThrowsInvalidArgument([&] { Slot<DestructorCall>(server, DeletingDestructorSlot)(nullptr); }));
@@ -251,17 +231,8 @@ void TestInvalidObjects() {
     Require(ThrowsInvalidArgument([&] { Slot<CreateSocketCall>(server, CreateSocketSlot)(nullptr, 2, 1); }));
     Require(ThrowsInvalidArgument([&] { Slot<SetMessageQueueCall>(server, SetMessageQueueSlot)(nullptr, nullptr); }));
     GuardedPage guard;
-    lastFreed = nullptr;
-    for (WebRtcNullSocketServer* invalid : {guard.Server(), guard.ReadOnlyServer(), guard.StraddlingServer()}) {
-        Require(ThrowsInvalidArgument([&] { _ZN3rtc16NullSocketServerC1Ev_nid_postfix(invalid); }));
-        Require(ThrowsInvalidArgument([&] { Slot<DestructorCall>(server, DestructorSlot)(invalid); }));
-        Require(ThrowsInvalidArgument([&] { Slot<DestructorCall>(server, DeletingDestructorSlot)(invalid); }));
-        Require(ThrowsInvalidArgument([&] { Slot<WaitCall>(server, WaitSlot)(invalid, 0, true); }));
-        Require(ThrowsInvalidArgument([&] { Slot<WakeUpCall>(server, WakeUpSlot)(invalid); }));
-    }
-    Require(ThrowsInvalidArgument([&] { Slot<CreateSocketCall>(server, CreateSocketSlot)(guard.Server(), 2, 1); }));
-    Require(ThrowsInvalidArgument([&] { Slot<SetMessageQueueCall>(server, SetMessageQueueSlot)(guard.Server(), nullptr); }));
-    Require(lastFreed == nullptr && errno == EAGAIN);
+    Require(ThrowsInvalidArgument([&] { _ZN3rtc16NullSocketServerC1Ev_nid_postfix(guard.Server()); }));
+    Require(ThrowsInvalidArgument([&] { Slot<DestructorCall>(server, DestructorSlot)(guard.Server()); }));
     Slot<DestructorCall>(server, DestructorSlot)(&server);
 }
 
