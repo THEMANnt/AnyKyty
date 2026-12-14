@@ -2038,8 +2038,8 @@ void CheckForwardingDoesNotMergeMutableHelperCalls() {
 		emit(spv::OpLabel, {l_main});
 		emit(spv::OpFunctionCall, {t_u32, m_a, f_read, c0});
 		if (mode == Mode::StoreBetween) {
-			emit(spv::OpAccessChain, {t_ptr_sb_u32, m_sptr, v_buf, c0, c1});
-			emit(spv::OpStore, {m_sptr, m_a});
+			emit(spv::OpAccessChain, {t_ptr_sb_u32, m_sptr, v_buf, c0, c0});
+			emit(spv::OpStore, {m_sptr, c1});
 		} else if (mode == Mode::BarrierBetween) {
 			emit(spv::OpControlBarrier, {c2, c2, c0});
 		}
