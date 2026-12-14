@@ -331,6 +331,18 @@ void TableGraphicsModuleRoundTrips() {
         layout.push_data_start_dword = PushData::StartFor(cursor, layout.ShaderDataDwords());
         auto& table = module.info.table_plan;
         table.slots.emplace_back().low = {TablePlan::Operand::Kind::UserData, 2};
+        table.eval_ops.push_back({.opcode    = TablePlan::EvalOp::Opcode::LoadAddressU32,
+                                  .a         = {TablePlan::Operand::Kind::UserData, 4},
+                                  .b         = {TablePlan::Operand::Kind::UserData, 5},
+                                  .c         = {TablePlan::Operand::Kind::Slot, 0},
+                                  .immediate = 12});
+        table.eval_ops.push_back({.opcode = TablePlan::EvalOp::Opcode::BitwiseOr32,
+                                  .a      = {TablePlan::Operand::Kind::Eval, 0},
+                                  .b      = {TablePlan::Operand::Kind::Immediate, 0x1000u}});
+        table.buffers.push_back({{{TablePlan::Operand::Kind::Eval, 1},
+                                  {TablePlan::Operand::Kind::Immediate, 0u},
+                                  {TablePlan::Operand::Kind::Immediate, 4u},
+                                  {TablePlan::Operand::Kind::Immediate, 0u}}});
         table.cpu.push_back(1);
         table.gpu.push_back(1);
         module.specialization.samplers.emplace_back().indirect_root = 2;

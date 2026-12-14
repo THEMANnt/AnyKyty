@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/lodStatsReport.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/memory.h"
 
@@ -128,6 +129,7 @@ struct State {
 	uint64_t                  fence         = 0;
 	std::array<std::pair<uint64_t, uint32_t>, 256> draws {};
 	std::array<std::vector<uint32_t>, 2>           blocks;
+	std::array<std::vector<uint32_t>, 2>           evals;
 	std::vector<uint32_t>                          words, lod_stats;
 	std::vector<std::array<uint64_t, 3>>           ranges;
 	std::vector<uint64_t>                          pages;
@@ -190,9 +192,11 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 	for (uint32_t st = 0; st < view.stages; ++st) {
 		const auto& stage = view.stage[st];
 		auto&       slots = state.blocks[st];
+		auto&       evals = state.evals[st];
 		slots.resize(stage.block_dwords);
-		const std::array<const uint32_t*, 3> bases {st == 0 ? state.registers.gs_user.data() : state.registers.ps_user.data(),
-		                                            slots.data(), stage.constants.data()};
+		evals.resize(stage.eval_ops.size());
+		const std::array<const uint32_t*, 4> bases {st == 0 ? state.registers.gs_user.data() : state.registers.ps_user.data(),
+		                                            slots.data(), stage.constants.data(), evals.data()};
 		const auto get = [&](uint16_t operand) { return bases[operand >> 14u][operand & 0x3fffu]; };
 		uint32_t   begin = 0;
 		for (const auto end: stage.level_ends) {
@@ -217,6 +221,28 @@ Loss Evaluate(State& state, const View& view, Ticket& ticket) {
 					return Loss::Short;
 			}
 			begin = end;
+		}
+		for (size_t i = 0; i < stage.eval_ops.size(); ++i) {
+			using EvalOp = ShaderRecompiler::IR::TablePlan::EvalOp;
+			const auto& op     = stage.eval_ops[i];
+			const auto  opcode = static_cast<EvalOp::Opcode>(op.opcode);
+			if (opcode == EvalOp::Opcode::LoadAddressU32 || opcode == EvalOp::Opcode::ReadConstBuffer) {
+				const bool bounded = op.bounded != 0;
+				uint64_t   address = 0;
+				bool       watched = false;
+				if (const auto loss = locate(get(op.args[0]), get(op.args[1]), bounded ? 0u : get(op.args[2]),
+				                             op.immediate, 1u, address, bounded, bounded ? get(op.args[2]) : 0u, watched);
+				    loss != Loss::None)
+					return loss;
+				state.ranges.push_back({address, 4ull, watched ? 1ull : 0ull});
+				backed += watched ? 1u : 0u;
+				if (watched ? !Libs::LibKernel::Memory::TryReadBackingToHost(address, &evals[i], 4ull)
+				            : !Read(&evals[i], address, 4ull))
+					return Loss::Short;
+			} else {
+				evals[i] = ShaderRecompiler::IR::TablePlan::EvalAlu(opcode, get(op.args[0]), get(op.args[1]),
+				                                                    get(op.args[2]), get(op.args[3]));
+			}
 		}
 		const auto first = state.words.size();
 		state.words.resize(first + stage.image_words.size());

@@ -189,8 +189,16 @@ struct RenderExecutor::TableFlatStage {
 		Operand                records;
 		bool                   bounded = false;
 	};
+	struct EvalOp {
+		ShaderRecompiler::IR::TablePlan::EvalOp::Opcode opcode =
+		    ShaderRecompiler::IR::TablePlan::EvalOp::Opcode::IAdd32;
+		std::array<Operand, 4> args {};
+		int32_t                immediate = 0;
+		bool                   bounded   = false;
+	};
 	std::vector<Run>      runs;
 	std::vector<uint32_t> level_ends;
+	std::vector<EvalOp>   eval_ops;
 	std::vector<Operand>  image_words;
 	std::vector<uint32_t> image_counts;
 	std::vector<Operand>  buffer_words;
@@ -222,13 +230,20 @@ struct RenderExecutor::TablePair {
 		uint16_t                  first = 0, count = 0;
 		static constexpr uint16_t NotBounded = 0xffff;
 	};
+	struct PackedEvalOp {
+		std::array<uint16_t, 4> args {};
+		int32_t                 immediate = 0;
+		uint8_t                 opcode    = 0;
+		uint8_t                 bounded   = 0;
+	};
 	struct PackedStage {
-		std::span<const PackedRun> runs;
-		std::span<const uint16_t>  level_ends, image_words, buffer_words;
-		std::span<const uint8_t>   image_counts;
-		std::span<const uint32_t>  constants;
-		uint32_t                   user_words = 0;
-		bool                       valid      = false;
+		std::span<const PackedRun>    runs;
+		std::span<const PackedEvalOp> eval_ops;
+		std::span<const uint16_t>     level_ends, image_words, buffer_words;
+		std::span<const uint8_t>      image_counts;
+		std::span<const uint32_t>     constants;
+		uint32_t                      user_words = 0;
+		bool                          valid      = false;
 	};
 	std::array<PackedStage, 2>      packed;
 	std::unique_ptr<std::byte[]>    packed_block;
@@ -345,6 +360,7 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t                WrittenEntries = 1024;
 	std::array<WrittenRange, WrittenEntries> written;
 	std::array<std::vector<uint32_t>, 2> blocks;
+	std::array<std::vector<uint32_t>, 2> evals;
 	std::array<ShaderRecompiler::IR::ResourceSnapshot, 2> snapshots;
 	std::array<ShaderStageRuntime, 2>                     runtimes;
 	std::array<PreparedBindings, 2>                       prepared;
@@ -1092,13 +1108,28 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	const auto lod_stats = [&](const std::array<uint32_t, 8>& image, uint32_t count) {
 		table.lod_stats.push_back(count >= 8u ? LodStatsReport::ImageField(image.data()) : LodStatsReport::NoCounterFlag);
 	};
+	const auto eval_op = [&](ShaderRecompiler::IR::TablePlan::EvalOp::Opcode opcode,
+	                         uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+	                         int32_t immediate, bool bounded, uint32_t& out) {
+		using Op = ShaderRecompiler::IR::TablePlan::EvalOp::Opcode;
+		if (opcode == Op::LoadAddressU32 || opcode == Op::ReadConstBuffer) {
+			uint64_t addr = 0;
+			if (!locate(a, b, bounded ? 0u : c, immediate, 1u, addr, bounded, bounded ? c : 0u)) return false;
+			return reader.Read(addr, 1u, &out);
+		}
+		out = ShaderRecompiler::IR::TablePlan::EvalAlu(opcode, a, b, c, d);
+		return true;
+	};
 	const auto by_operands = [&](uint32_t st) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
 		auto&       slots   = table.blocks[st];
-		const auto  value   = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
+		auto&       evals   = table.evals[st];
+		evals.resize(plan.eval_ops.size());
+		const auto value = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
 			if (operand.kind == Kind::Immediate) return operand.value;
 			if (operand.kind == Kind::Slot) return slots[operand.value];
+			if (operand.kind == Kind::Eval) return evals[operand.value];
 			if (TableCodeOperand(operand)) return TableCodeWord(operand, st == 0 ? pair.vs : pair.ps);
 			const auto index = operand.value - program.user_data_base;
 			return index < user_data[st].size() ? user_data[st][index] : 0;
@@ -1113,6 +1144,12 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 			}
 			for (size_t i = begin; i < end; ++i)
 				if (!reader.Read(table.addresses[i], runs[i].count, slots.data() + runs[i].first)) return false;
+		}
+		for (size_t i = 0; i < plan.eval_ops.size(); ++i) {
+			const auto& op = plan.eval_ops[i];
+			if (!eval_op(op.opcode, value(op.a), value(op.b), value(op.c), value(op.d), op.immediate, op.bounded,
+			             evals[i]))
+				return false;
 		}
 		for (size_t i = 0; i < plan.images.size(); ++i) {
 			const auto& descriptor = plan.images[i];
@@ -1130,7 +1167,8 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program = *pair.programs[st];
 		const auto& form    = pair.packed[st];
-		auto& slots = table.blocks[st];
+		auto&       slots   = table.blocks[st];
+		auto&       evals   = table.evals[st];
 		slots.resize(program.table_plan.BlockDwords());
 		if (table.addresses.size() < pair.runs[st].size()) table.addresses.resize(pair.runs[st].size());
 		if (!form.valid || form.runs.size() != pair.runs[st].size() || user_data[st].size() < form.user_words ||
@@ -1138,8 +1176,10 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 			if (!by_operands(st)) return false;
 			continue;
 		}
-		const std::array<const uint32_t*, 3> bases {user_data[st].data(), slots.data(), form.constants.data()};
-		const auto get = [&](uint16_t operand) { return bases[operand >> 14u][operand & 0x3fffu]; };
+		evals.resize(form.eval_ops.size());
+		const std::array<const uint32_t*, 4> bases {user_data[st].data(), slots.data(), form.constants.data(),
+		                                            evals.data()};
+		const auto get   = [&](uint16_t operand) { return bases[operand >> 14u][operand & 0x3fffu]; };
 		uint32_t   begin = 0;
 		for (const auto end: form.level_ends) {
 			for (auto i = begin; i < end; ++i) {
@@ -1152,6 +1192,13 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 			for (auto i = begin; i < end; ++i)
 				if (!reader.Read(table.addresses[i], form.runs[i].count, slots.data() + form.runs[i].first)) return false;
 			begin = end;
+		}
+		for (size_t i = 0; i < form.eval_ops.size(); ++i) {
+			const auto& op = form.eval_ops[i];
+			if (!eval_op(static_cast<ShaderRecompiler::IR::TablePlan::EvalOp::Opcode>(op.opcode),
+			             get(op.args[0]), get(op.args[1]), get(op.args[2]), get(op.args[3]),
+			             op.immediate, op.bounded != 0, evals[i]))
+				return false;
 		}
 		const auto first = words.size();
 		words.resize(first + form.image_words.size());
@@ -1261,7 +1308,8 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 		const auto& form = pair.packed[st];
 		const bool  flat = form.valid && form.buffer_words.size() == 4 * plan.buffers.size() &&
 		                  user_data[st].size() >= form.user_words && user_data[st].size() <= 64;
-		const std::array<const uint32_t*, 3> bases {user_data[st].data(), block.data(), form.constants.data()};
+		const std::array<const uint32_t*, 4> bases {user_data[st].data(), block.data(), form.constants.data(),
+		                                            table.evals[st].data()};
 		uint32_t   memo_hits = 0;
 		for (size_t i = 0; i < plan.buffers.size(); ++i) {
 			auto& [words4, entry] = entries[i];
@@ -1276,6 +1324,7 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 					const auto& operand = plan.buffers[i][w];
 					fresh[w] = operand.kind == Kind::Immediate ? operand.value
 					           : operand.kind == Kind::Slot    ? block[operand.value]
+					           : operand.kind == Kind::Eval    ? table.evals[st][operand.value]
 					           : TableCodeOperand(operand)     ? TableCodeWord(operand, st == 0 ? pair.vs : pair.ps)
 					           : operand.value - program.user_data_base < user_data[st].size()
 					               ? user_data[st][operand.value - program.user_data_base]
@@ -1642,6 +1691,9 @@ static void TableScoutPublish(Pair& pair) {
 				stage.segments.back().count = static_cast<uint16_t>(stage.segments.back().count + run.count);
 			else
 				stage.segments.push_back({run.first, run.count});
+		}
+		for (const auto& op: form.eval_ops) {
+			stage.eval_ops.push_back({op.args, op.immediate, op.opcode, op.bounded});
 		}
 		stage.level_ends.assign(form.level_ends.begin(), form.level_ends.end());
 		stage.image_words.assign(form.image_words.begin(), form.image_words.end());
@@ -2049,6 +2101,7 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 		flat.constants.push_back(0);
 		const auto flat_of = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> TableFlatStage::Operand {
 			if (operand.kind == Kind::Slot) return {operand.value, 1};
+			if (operand.kind == Kind::Eval) return {operand.value, 3};
 			if (TableCodeOperand(operand)) {
 				flat.constants.push_back(TableCodeWord(operand, st == 0 ? pair.vs : pair.ps));
 				return {static_cast<uint32_t>(flat.constants.size() - 1), 2};
@@ -2069,6 +2122,12 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 			                     run.read.immediate, run.first, run.count, flat_of(run.read.records), run.read.bounded});
 			if (i + 1 == runs.size() || runs[i + 1].level != run.level) flat.level_ends.push_back(static_cast<uint32_t>(i + 1));
 		}
+		for (const auto& op: plan.eval_ops) {
+			flat.eval_ops.push_back({op.opcode,
+			                         {flat_of(op.a), flat_of(op.b), flat_of(op.c), flat_of(op.d)},
+			                         op.immediate,
+			                         op.bounded});
+		}
 		for (const auto& descriptor: plan.images) {
 			flat.image_counts.push_back(descriptor.count);
 			for (uint32_t w = 0; w < descriptor.count; ++w) flat.image_words.push_back(flat_of(descriptor.words[w]));
@@ -2088,17 +2147,17 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 	pair.packed_at    = nullptr;
 	pair.packed_bytes = 0;
 	const auto operand = [](const TableFlatStage::Operand& from, bool& fits) -> uint16_t {
-		if (from.base > 2 || from.index >= 0x4000u) fits = false;
+		if (from.base > 3 || from.index >= 0x4000u) fits = false;
 		return static_cast<uint16_t>(from.base << 14u | (from.index & 0x3fffu));
 	};
 	const auto align = [](size_t at, size_t to) { return (at + to - 1) / to * to; };
-	std::array<std::array<size_t, 6>, 2> offsets {};
+	std::array<std::array<size_t, 7>, 2> offsets {};
 	size_t                               bytes = 0;
 	std::array<bool, 2>                  fits {};
 	for (uint32_t st = 0; st < 2; ++st) {
 		if (pair.programs[st] == nullptr) continue;
 		const auto& flat = flat_forms[st];
-		fits[st]         = flat.runs.size() < 0x10000 && flat.image_words.size() < 0x10000;
+		fits[st] = flat.runs.size() < 0x10000 && flat.image_words.size() < 0x10000 && flat.eval_ops.size() < 0x4000;
 		for (const auto end: flat.level_ends) fits[st] = fits[st] && end < 0x10000;
 		for (const auto count: flat.image_counts) fits[st] = fits[st] && count < 0x100;
 		for (const auto& run: flat.runs) fits[st] = fits[st] && run.first < 0x10000 && run.count < 0x10000;
@@ -2108,6 +2167,8 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		bytes += flat.runs.size() * sizeof(Pair::PackedRun);
 		offsets[st][1] = bytes;
 		bytes += flat.constants.size() * sizeof(uint32_t);
+		offsets[st][6] = bytes;
+		bytes += flat.eval_ops.size() * sizeof(Pair::PackedEvalOp);
 		offsets[st][2] = bytes;
 		bytes += flat.level_ends.size() * sizeof(uint16_t);
 		offsets[st][3] = bytes;
@@ -2140,6 +2201,15 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		}
 		auto* constants = reinterpret_cast<uint32_t*>(base + offsets[st][1]);
 		std::copy(flat.constants.begin(), flat.constants.end(), constants);
+		auto* eval_ops = reinterpret_cast<Pair::PackedEvalOp*>(base + offsets[st][6]);
+		for (size_t i = 0; i < flat.eval_ops.size(); ++i) {
+			const auto& op = flat.eval_ops[i];
+			eval_ops[i]    = {.args      = {operand(op.args[0], operand_fits), operand(op.args[1], operand_fits),
+			                                operand(op.args[2], operand_fits), operand(op.args[3], operand_fits)},
+			                  .immediate = op.immediate,
+			                  .opcode    = static_cast<uint8_t>(op.opcode),
+			                  .bounded   = op.bounded ? uint8_t {1} : uint8_t {0}};
+		}
 		auto* level_ends = reinterpret_cast<uint16_t*>(base + offsets[st][2]);
 		for (size_t i = 0; i < flat.level_ends.size(); ++i) level_ends[i] = static_cast<uint16_t>(flat.level_ends[i]);
 		auto* image_words = reinterpret_cast<uint16_t*>(base + offsets[st][3]);
@@ -2149,6 +2219,7 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		auto* image_counts = reinterpret_cast<uint8_t*>(base + offsets[st][5]);
 		for (size_t i = 0; i < flat.image_counts.size(); ++i) image_counts[i] = static_cast<uint8_t>(flat.image_counts[i]);
 		packed = {.runs         = {runs, flat.runs.size()},
+		          .eval_ops     = {eval_ops, flat.eval_ops.size()},
 		          .level_ends   = {level_ends, flat.level_ends.size()},
 		          .image_words  = {image_words, flat.image_words.size()},
 		          .buffer_words = {buffer_words, flat.buffer_words.size()},

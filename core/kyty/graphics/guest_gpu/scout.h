@@ -47,12 +47,20 @@ struct Segment {
 	uint16_t first = 0, count = 0;
 };
 
+struct EvalOp {
+	std::array<uint16_t, 4> args {};
+	int32_t                 immediate = 0;
+	uint8_t                 opcode    = 0;
+	uint8_t                 bounded   = 0;
+};
+
 struct View {
 	std::array<uint64_t, 3> key {};
 	uint64_t                version = 0;
 	uint32_t                stages  = 0;
 	struct Stage {
 		std::vector<Run>      runs;
+		std::vector<EvalOp>   eval_ops;
 		std::vector<Segment>  segments;
 		std::vector<uint16_t> level_ends, image_words, buffer_words;
 		std::vector<uint8_t>  image_counts;
