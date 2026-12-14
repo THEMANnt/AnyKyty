@@ -548,7 +548,6 @@ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	operation.sequence  = sequence;
 	if (operation.memory_effects == GuestMemoryEffects::Unknown) {
 		m_untracked_guest_write = sequence;
-		m_queue_untracked_write[m_current_queue] = sequence;
 	}
 	m_operations.Push(std::move(operation));
 	return sequence;
@@ -1823,8 +1822,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			} else if (count_instruction) {
 				Common::FrameProfile::Count(Counter::CpDecisionKnown);
 			}
-			const auto untracked = std::max(m_pipeline->QueueUntrackedWrite(),
-			                                m_pipeline->QueueUntrackedWrite(writer->queue));
+			const auto untracked = m_pipeline->m_untracked_guest_write;
 			const bool valid_wait = GuestRange {address, bytes}.Valid() &&
 			                        !HasWaitImage(m_renderer.GetTextureCache(), address, bytes);
 			const bool untracked_clean =
@@ -1882,7 +1880,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			Common::FrameProfile::Count(writer ? Counter::CpWaitUnknownValue : Counter::CpWaitNoWriter);
 		}
 		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
-		const auto required = m_pipeline != nullptr ? m_pipeline->QueueUntrackedWrite() : 0;
+		const auto required = m_pipeline != nullptr ? m_pipeline->m_untracked_guest_write : 0;
 		const bool ready = m_pipeline != nullptr && m_pipeline->m_executed.Load() >= required;
 		const bool range_gpu_clean =
 		    GuestRange {address, bytes}.Valid() &&
@@ -2859,7 +2857,7 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 void CommandProcessor::SyncFetchWithExecution() {
 	if (m_pipeline != nullptr) {
 		m_fetch_sync_sequence = m_pipeline->NextSequence() - 1;
-		m_pipeline->NoteQueueOrderedSequence(m_pipeline->QueueUntrackedWrite());
+		m_pipeline->NoteQueueOrderedSequence(m_pipeline->m_untracked_guest_write);
 	}
 }
 
