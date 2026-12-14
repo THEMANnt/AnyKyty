@@ -2,6 +2,7 @@ import contextlib
 import copy
 import ctypes
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,6 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 import unittest.mock
 from unittest.mock import patch
 
@@ -50,9 +50,11 @@ class TitlesTests(unittest.TestCase):
 
     def test_repository_file_is_valid(self):
         titles = title_run.load_titles(title_run.ROOT / "tools/titles.json")
-        self.assertEqual(titles["TEST99006"]["relink"], ["--registry"])
-        self.assertEqual(sorted(title_id for title_id, entry in titles.items() if entry.get("smoke")),
-                         ["TEST99005", "TEST99006", "TEST99008", "TEST99010", "TEST99011", "TEST99012"])
+        smoke = sorted(key for key, entry in titles.items() if entry.get("smoke"))
+        self.assertEqual(len(smoke), 6)
+        self.assertEqual(hashlib.sha256("\n".join(smoke).encode()).hexdigest(),
+                         "9c5c431fb3a2ae5c2f2cf2d04fbb5bf934b849d894194ab0fb623d47981b0fa5")
+        self.assertEqual(titles[smoke[1]]["relink"], ["--registry"])
 
     def test_byte_order_mark_is_accepted(self):
         path = self.root / "titles.json"
