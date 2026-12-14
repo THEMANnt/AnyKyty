@@ -211,7 +211,7 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     guard.SetFirstPageReadOnly(false);
     std::memset(&presets, 0x5A, sizeof(presets));
     Require(RequireErrno(0x1306, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets); }, "GamePresets valid errno") == USER_SERVICE_OK, "GamePresets valid");
-    Require(presets.display_sub_titles <= 2u, "GamePresets subtitles preset");
+    Require(presets.display_sub_titles == 1u || presets.display_sub_titles == 2u, "GamePresets subtitles preset");
 }
 
 void CheckUserNameBounds(GuardedPage& guard) {
