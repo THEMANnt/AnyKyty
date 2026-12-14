@@ -13,6 +13,7 @@ struct OpaqueJSContext;
 struct OpaqueJSValue;
 using JSContextRef = const OpaqueJSContext*;
 using JSValueRef = const OpaqueJSValue*;
+struct WKGeolocationProviderBase;
 }
 
 extern "C" {
@@ -145,6 +146,9 @@ void APS5_VABI WKBundleNodeHandleSetHTMLInputElementSpellcheckEnabled(const void
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementValueForUser(const void* nodeHandleRef, const void* valueRef);
 bool APS5_VABI WKBundleNodeHandleGetHTMLInputElementLastChangeWasUserEdit(const void* nodeHandleRef);
 bool APS5_VABI WKBundleNodeHandleGetHTMLTextAreaElementLastChangeWasUserEdit(const void* nodeHandleRef);
+void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFillButtonEnabledWithButtonType(const void* nodeHandleRef, std::uint8_t autoFillButtonType);
+std::uint8_t APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutoFillButtonType(const void* nodeHandleRef);
+std::uint8_t APS5_VABI WKBundleNodeHandleGetHTMLInputElementLastAutoFillButtonType(const void* nodeHandleRef);
 std::uint32_t APS5_VABI WKBundlePageGetTypeID();
 const void* APS5_VABI WKBundlePageGetInspector(const void* pageRef);
 double APS5_VABI WKBundlePageGetBackingScaleFactor(const void* pageRef);
@@ -160,6 +164,7 @@ void APS5_VABI WKBundlePageWillExitFullScreen(const void* pageRef);
 void APS5_VABI WKBundlePageSetBottomOverhangImage(const void* pageRef, const void* imageRef);
 void APS5_VABI WKBundlePageSetTopOverhangImage(const void* pageRef, const void* imageRef);
 void APS5_VABI WKBundlePageSetPaintedObjectsCounterThreshold(const void* pageRef, std::uint64_t threshold);
+bool APS5_VABI WKBundlePageHasLocalDataForURL(const void* pageRef, const void* urlRef);
 std::uint32_t APS5_VABI WKBundlePageOverlayGetTypeID();
 std::uint32_t APS5_VABI WKBundleRangeHandleGetTypeID();
 std::uint32_t APS5_VABI WKBundleScriptWorldGetTypeID();
@@ -179,6 +184,7 @@ std::uint32_t APS5_VABI WKConnectionGetTypeID();
 const void* APS5_VABI WKContextCreate();
 const void* APS5_VABI WKContextCreateWithConfiguration(const void* configurationRef);
 const void* APS5_VABI WKContextCreateWithInjectedBundlePath(const void* pathRef);
+const void* APS5_VABI WKContextGetGeolocationManager(const void* contextRef);
 std::uint32_t APS5_VABI WKContextGetTypeID();
 bool APS5_VABI WKContextGetUsesSingleWebProcess(const void* contextRef);
 std::uint32_t APS5_VABI WKContextMenuItemGetTypeID();
@@ -209,6 +215,7 @@ bool APS5_VABI WKDownloadGetWasUserInitiated(const void* downloadRef);
 const void* APS5_VABI WKErrorCopyWKErrorDomain();
 std::uint32_t APS5_VABI WKErrorGetTypeID();
 std::uint32_t APS5_VABI WKFormSubmissionListenerGetTypeID();
+void APS5_VABI WKFormSubmissionListenerContinue(const void* listenerRef);
 std::uint32_t APS5_VABI WKFrameGetTypeID();
 std::uint64_t APS5_VABI WKFrameHandleGetFrameID(const void* frameHandleRef);
 bool APS5_VABI WKFrameCanProvideSource(const void* frameRef);
@@ -235,6 +242,10 @@ void APS5_VABI WKFramePolicyListenerUseInNewProcess(const void* policyListenerRe
 void APS5_VABI WKFramePolicyListenerUseInNewProcessWithPolicies(const void* policyListenerRef, const void* websitePoliciesRef);
 void APS5_VABI WKFramePolicyListenerUseWithPolicies(const void* policyListenerRef, const void* websitePoliciesRef);
 std::uint32_t APS5_VABI WKGeolocationManagerGetTypeID();
+void APS5_VABI WKGeolocationManagerProviderDidChangePosition(const void* managerRef, const void* positionRef);
+void APS5_VABI WKGeolocationManagerProviderDidFailToDeterminePosition(const void* managerRef);
+void APS5_VABI WKGeolocationManagerProviderDidFailToDeterminePositionWithErrorMessage(const void* managerRef, const void* errorMessageRef);
+void APS5_VABI WKGeolocationManagerSetProvider(const void* managerRef, const NKWebKit::WKGeolocationProviderBase* provider);
 void APS5_VABI WKGeolocationPermissionRequestAllow(const void* permissionRequestRef);
 void APS5_VABI WKGeolocationPermissionRequestDeny(const void* permissionRequestRef);
 std::uint32_t APS5_VABI WKGeolocationPermissionRequestGetTypeID();
@@ -606,6 +617,7 @@ void APS5_VABI WKUserContentExtensionStoreCompile(const void* storeRef, const vo
 const void* APS5_VABI WKUserContentExtensionStoreCreate(const void* pathRef);
 std::uint32_t APS5_VABI WKUserContentExtensionStoreGetTypeID();
 void APS5_VABI WKUserContentExtensionStoreLookup(const void* storeRef, const void* identifierRef, void* context, WKUserContentExtensionStoreFunction callback);
+void APS5_VABI WKUserContentExtensionStoreRemove(const void* storeRef, const void* identifierRef, void* context, WKUserContentExtensionStoreFunction callback);
 const void* APS5_VABI WKUserContentURLPatternCopyHost(const void* urlPatternRef);
 const void* APS5_VABI WKUserContentURLPatternCopyScheme(const void* urlPatternRef);
 const void* APS5_VABI WKUserContentURLPatternCreate(const void* patternRef);
@@ -643,6 +655,7 @@ void APS5_VABI WKConnectionSetConnectionClient(const void* connectionRef, const 
 void APS5_VABI WKClearMockMediaDevices();
 void APS5_VABI WKRemoveMockMediaDevice(const void* persistentIdRef);
 void APS5_VABI WKResetMockMediaDevices();
+void APS5_VABI WKUserMediaPermissionCheckSetUserMediaAccessInfo(const void* checkRef, const void* userMediaIDRef, bool isAllowed);
 void APS5_VABI WKUserMediaPermissionRequestAllow(const void* requestRef);
 void APS5_VABI WKUserMediaPermissionRequestDeny(const void* requestRef);
 std::uint32_t APS5_VABI WKContextGetCacheModel(const void* contextRef);
