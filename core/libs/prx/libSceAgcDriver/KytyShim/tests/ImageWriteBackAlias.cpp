@@ -40,6 +40,14 @@ struct TextureCacheTestAccess {
 		cache.ClearImage(command, image, vk::Format::eR32Uint, range, clear);
 	}
 
+	static void ClearDepthLayer(TextureCache& cache, CommandBuffer& command, ImageId image,
+	                            uint32_t layer, float depth, bool preserve) {
+		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eDepth, 0, 1, layer, 1};
+		const TextureCache::ClearLayers run {layer, 1, {.depthStencil = {depth, 0}}};
+		Common::ScopedLock lock {cache.m_lock};
+		cache.ClearImageLayers(command, image, vk::Format::eD32Sfloat, range, {&run, 1}, preserve);
+	}
+
 	static bool QueueDownload(TextureCache& cache, ImageId image) {
 		Common::ScopedLock lock {cache.m_lock};
 		return cache.DownloadImageMemory(image);
@@ -279,6 +287,22 @@ const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
 		const float expected_feedback = i / (Width * Height) == 1 ? 0.5f : 0.125f;
 		if (pixels[2 * Pixels + i] != expected_feedback) return "a depth feedback copy read stale texels";
 	}
+	const auto clear = [&](uint32_t layer, float depth, bool preserve = true) {
+		TextureCacheTestAccess::ClearDepthLayer(textures, scheduler.Current(), source, layer, depth, preserve);
+		return image.ContentVersion();
+	};
+	const auto first_clear = clear(0, 0.375f);
+	const auto repeated = clear(0, 0.375f) == first_clear;
+	const auto next_clear = clear(1, 0.625f);
+	const auto repeated_next = clear(1, 0.625f) == next_clear;
+	const auto overwrite = clear(1, 0.25f, false);
+	const auto final_clear = clear(1, 0.625f);
+	const auto final_tick = scheduler.CurrentTick();
+	scheduler.Wait(final_tick);
+	scheduler.WaitPriorityOperations(final_tick);
+	if (!repeated || !repeated_next) return "an identical depth clear changed the content version";
+	if (next_clear == first_clear) return "a clear of a different depth layer kept the old content version";
+	if (final_clear == overwrite) return "an intervening depth write did not expire the saved clear";
 	return nullptr;
 }
 

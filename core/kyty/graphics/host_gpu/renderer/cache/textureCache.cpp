@@ -4932,22 +4932,21 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
                                     const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
                                     bool preserve_clear_content) {
-	auto&      image            = m_slot_images[id];
-	const bool depth_only_clear = image.info.IsDepth() && range.aspectMask == vk::ImageAspectFlagBits::eDepth;
+	auto&      image = m_slot_images[id];
+	const bool depth_only_clear = preserve_clear_content && image.info.IsDepth() && range.levelCount == 1 &&
+	                              range.aspectMask == vk::ImageAspectFlagBits::eDepth;
 	const bool already_clean_gpu =
 	    preserve_clear_content && (!image.info.IsDepth() || depth_only_clear) && image.IsGpuModified() &&
 	    !image.IsBufferModified() && !image.IsCpuDirty();
+	const auto encode_clear = [&](const vk::ClearValue& clear) {
+		if (!depth_only_clear) return clear.color;
+		const std::array<uint32_t, 4> bits {std::bit_cast<uint32_t>(clear.depthStencil.depth)};
+		return vk::ClearColorValue {.uint32 = {bits}};
+	};
+	constexpr size_t MaxAppliedClears = 512;
 	bool keep_clear_content = false;
 	bool all_runs_applied   = false;
 	if (already_clean_gpu) {
-		const auto encode_clear = [&](const vk::ClearValue& clear) {
-			if (!depth_only_clear) return clear.color;
-			vk::ClearColorValue encoded {};
-			uint32_t            depth_bits = 0;
-			std::memcpy(&depth_bits, &clear.depthStencil.depth, sizeof(depth_bits));
-			encoded.uint32[0] = depth_bits;
-			return encoded;
-		};
 		const auto clear_compatible = [&](const Image::AppliedColorClear& prev, const vk::ClearColorValue& color) {
 			if (depth_only_clear) {
 				return prev.format == format && prev.color.uint32[0] == color.uint32[0];
@@ -4959,8 +4958,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			image.applied_clears.clear();
 			image.applied_clears_version = cv;
 		}
-		bool             conflict         = false;
-		constexpr size_t MaxAppliedClears = 512;
+		bool conflict = false;
 		for (const auto& run: runs) {
 			const uint32_t run_end   = run.first + run.count;
 			const auto     run_color = encode_clear(run.clear);
@@ -4975,8 +4973,8 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			}
 			if (conflict) break;
 		}
-		if (!conflict && image.applied_clears.size() + runs.size() <= MaxAppliedClears) {
-			keep_clear_content = true;
+		if (!conflict && (depth_only_clear || image.applied_clears.size() + runs.size() <= MaxAppliedClears)) {
+			keep_clear_content = !depth_only_clear;
 			all_runs_applied   = true;
 			for (const auto& run: runs) {
 				const auto run_color = encode_clear(run.clear);
@@ -4987,8 +4985,10 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 				    });
 				if (!exists) {
 					all_runs_applied = false;
-					image.applied_clears.push_back(
-					    {range.baseMipLevel, run.first, run.count, format, run_color});
+					if (keep_clear_content) {
+						image.applied_clears.push_back(
+						    {range.baseMipLevel, run.first, run.count, format, run_color});
+					}
 				}
 			}
 		}
@@ -5099,6 +5099,16 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 	} else {
 		CommitGpuWrite(image);
+		if (depth_only_clear) {
+			image.applied_clears.clear();
+			image.applied_clears_version = image.ContentVersion();
+			if (runs.size() <= MaxAppliedClears) {
+				for (const auto& run: runs) {
+					image.applied_clears.push_back(
+					    {range.baseMipLevel, run.first, run.count, format, encode_clear(run.clear)});
+				}
+			}
+		}
 	}
 }
 
