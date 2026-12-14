@@ -7,7 +7,7 @@ on:
       - demo/web/**
       - tools/test_web.py
   push:
-    branches: [main]
+    branches: [AnyKyty]
     paths:
       - .github/workflows/web-tests.yml
       - demo/web/**

@@ -41,7 +41,7 @@ body:
     id: host_report
     attributes:
       label: Host report
-      description: Set `ANYPS5_HOST_REPORT=1` before launching a converted game. The report prints to stderr after Vulkan device selection, so it may be absent if startup stops earlier. Review the block before pasting it here. It includes system and driver details, Vulkan requirements, SDL versions and set `APS5_*`, `ANYPS5_*`, `VK_*` and `SDL_*` variables. See [Host report](https://github.com/boykopovar/AnyPS5/blob/main/docs/user/USAGE.md#host-report).
+      description: Set `ANYPS5_HOST_REPORT=1` before launching a converted game. The report prints to stderr after Vulkan device selection, so it may be absent if startup stops earlier. Review the block before pasting it here. It includes system and driver details, Vulkan requirements, SDL versions and set `APS5_*`, `ANYPS5_*`, `VK_*` and `SDL_*` variables. See [Host report](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/USAGE.md#host-report).
       render: text
   - type: textarea
     id: steps
@@ -62,4 +62,4 @@ body:
     id: notes
     attributes:
       label: What was checked
-      description: Other devices or commits tried, and whether it happens every run. If you have a run report, attach the [redacted bug report bundle](https://github.com/boykopovar/AnyPS5/blob/main/docs/user/USAGE.md#bug-report-bundle). Attach screenshots if relevant.
+      description: Other devices or commits tried, and whether it happens every run. If you have a run report, attach the [redacted bug report bundle](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/USAGE.md#bug-report-bundle). Attach screenshots if relevant.
