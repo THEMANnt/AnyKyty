@@ -177,7 +177,17 @@ int APS5_VABI sceFreeTypeOtUnknown_qAPXM5DN62Q_nid_no_patch() {
 APS5_EXPORT("qAPXM5DN62Q", sceFreeTypeOtUnknown_qAPXM5DN62Q_nid_no_patch);
 
 int APS5_VABI FT_Render_Glyph_Internal_nid_postfix(FreeType::GuestLibrary* library, FreeType::GuestGlyphSlotRec* slot, std::int32_t renderMode) {
-    if (!library || !slot || !slot->face || slot->library != library) NotImplemented_nid_no_patch(__func__);
+    if (!library || !slot) NotImplemented_nid_no_patch(__func__);
+    FreeType::GuestGlyphSlotRec guestSlot{};
+    FT_Library hostLibrary = nullptr;
+    {
+        const int savedErrno = errno;
+        const bool copiedSlot = GuestCopyIn_nid_no_patch(&guestSlot, slot, sizeof(guestSlot));
+        const bool copiedLib = GuestCopyIn_nid_no_patch(&hostLibrary, &library->host, sizeof(hostLibrary));
+        errno = savedErrno;
+        if (!copiedSlot || !copiedLib) NotImplemented_nid_no_patch(__func__);
+    }
+    if (!hostLibrary || !guestSlot.face || guestSlot.library != library) NotImplemented_nid_no_patch(__func__);
     bool owned = false;
     for (const auto& face : library->faces) owned = owned || &face->slot == slot;
     if (!owned) NotImplemented_nid_no_patch(__func__);
@@ -367,6 +377,19 @@ void* APS5_VABI ft_service_list_lookup_nid_postfix(const GuestServiceDesc* descr
         }
     }
     return nullptr;
+}
+
+void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t* base,
+                                           const std::uint8_t* limit, std::int32_t level) {
+    struct Fields {
+        const std::uint8_t* base;
+        const std::uint8_t* limit;
+        std::int32_t level;
+        std::int32_t error;
+    };
+    static_assert(sizeof(Fields) == 24 && offsetof(Fields, level) == 16 && offsetof(Fields, error) == 20);
+    const Fields fields{base, limit, level, 0};
+    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
 }
 
 }
