@@ -109,10 +109,12 @@ class GuestTestTargets(unittest.TestCase):
         guest = self.target("atrac9_gradient_tests", source=test_source, fragment="lib/libatrac9.a")
         library = self.target("atrac9", target_type="STATIC_LIBRARY", source="core/libs/prx/libSceAjm.native/src/Atrac9.c")
         library["artifacts"] = [{"path": "lib/libatrac9.a"}]
+        guest["dependencies"] = [{"id": library["id"]}]
         host = self.target("host_tests", source="core/libs/tests/Host.cpp")
         build = self.fixture([guest, library, host])
         self.assertEqual(self.selections(build, None), ["atrac9_gradient_tests"])
         self.assertEqual(self.selections(build, [test_source]), ["atrac9_gradient_tests"])
+        self.assertEqual(self.selections(build, [library["sources"][0]["path"]]), ["atrac9_gradient_tests"])
 
     def test_a_header_change_selects_every_guest_test(self):
         guest_a = self.target("guest_a_tests", source="core/libs/tests/GuestA.cpp", fragment="libc.prx")
