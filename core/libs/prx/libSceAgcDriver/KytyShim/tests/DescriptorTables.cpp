@@ -268,7 +268,8 @@ IR::DescriptorValue HeapTexture(uint64_t address) {
 }
 
 void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
-	RenderContext renderer(graphics);
+	auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+	auto& renderer       = *renderer_owner;
 	renderer.MapMemory(address, bytes);
 	CommandProcessor processor(renderer, 0);
 	processor.Reset();
@@ -1760,7 +1761,8 @@ void CheckHeapDispatchBarriers(GraphicContext& graphics, uint64_t address, uint6
 }
 
 void CheckHeapMultiViewDcc(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
-	RenderContext renderer(graphics);
+	auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+	auto& renderer       = *renderer_owner;
 	renderer.MapMemory(address, bytes);
 	CommandProcessor processor(renderer, 0);
 	processor.Reset();
@@ -1915,7 +1917,8 @@ void CheckHeapMultiViewDcc(GraphicContext& graphics, uint64_t address, uint64_t 
 
 void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	{
-		RenderContext renderer(graphics);
+		auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto& renderer       = *renderer_owner;
 		renderer.MapMemory(address, bytes);
 		CommandProcessor processor(renderer, 0);
 		processor.Reset();
@@ -2032,7 +2035,8 @@ void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t addres
 	}
 
 	{
-		RenderContext renderer(graphics);
+		auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto& renderer       = *renderer_owner;
 		renderer.MapMemory(address, bytes);
 		CommandProcessor processor(renderer, 0);
 		processor.Reset();
@@ -2168,8 +2172,9 @@ void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64
 		Check(false, "dcc epoch filters: guest mapping holds the split DCC test layout");
 		return;
 	}
-	RenderContext renderer(graphics);
-	const auto    left_bytes  = gap - address;
+	auto          renderer_owner = std::make_unique<RenderContext>(graphics);
+	auto&         renderer       = *renderer_owner;
+	const auto    left_bytes     = gap - address;
 	const auto    right_bytes = address + bytes - right;
 	renderer.MapMemory(address, left_bytes);
 	renderer.MapMemory(right, right_bytes);
@@ -2296,7 +2301,8 @@ void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64
 }
 
 void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
-	RenderContext renderer(graphics);
+	auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+	auto& renderer       = *renderer_owner;
 	renderer.MapMemory(address, bytes);
 	CommandProcessor processor(renderer, 0);
 	processor.Reset();
@@ -2537,7 +2543,8 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 
 void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	{
-		RenderContext renderer(graphics);
+		auto  renderer_owner = std::make_unique<RenderContext>(graphics);
+		auto& renderer       = *renderer_owner;
 	renderer.MapMemory(address, bytes);
 	CommandProcessor processor(renderer, 0);
 	processor.Reset();
