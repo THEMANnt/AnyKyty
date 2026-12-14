@@ -1315,6 +1315,78 @@ constexpr Common::FrameProfile::Counter OperationCounters[] = {
     Common::FrameProfile::Counter::Dispatches, Common::FrameProfile::Counter::Callbacks};
 static_assert(std::size(OperationStages) == static_cast<size_t>(GpuOperationKind::Callback) + 1);
 
+#if defined(ANYPS5_KYTY)
+static void MaybeSubmitWhenIdle(CommandScheduler& scheduler, uint64_t recorded_ops) {
+	if (!scheduler.Recording()) {
+		return;
+	}
+	constexpr uint32_t MinWorkOps        = 8;
+	constexpr uint32_t MinWorkOpsInPass  = 16;
+	constexpr int64_t  RefreshIntervalNs = 250'000;
+	constexpr int64_t  MinFlushGapNs     = 500'000;
+	constexpr int64_t  MaxHoldNs         = 500'000;
+
+	struct IdleSubmitState {
+		const CommandScheduler* scheduler           = nullptr;
+		VkSemaphore             semaphore           = VK_NULL_HANDLE;
+		uint64_t                last_submitted_tick = 0;
+		uint64_t                tick                = 0;
+		uint32_t                work_ops            = 0;
+		int64_t                 first_work_ns       = 0;
+		int64_t                 last_refresh_ns     = 0;
+		int64_t                 last_flush_ns       = 0;
+	};
+	static thread_local IdleSubmitState state {};
+
+	auto&      master    = scheduler.GetMasterSemaphore();
+	const auto semaphore = static_cast<VkSemaphore>(master.Handle());
+	const auto submitted = scheduler.SubmittedTick();
+	if (state.scheduler != &scheduler || state.semaphore != semaphore ||
+	    submitted < state.last_submitted_tick) {
+		state           = {};
+		state.scheduler = &scheduler;
+		state.semaphore = semaphore;
+	}
+	state.last_submitted_tick = submitted;
+
+	const auto tick = scheduler.CurrentTick();
+	if (state.tick != tick) {
+		state.tick          = tick;
+		state.work_ops      = 0;
+		state.first_work_ns = 0;
+	}
+	if (recorded_ops == 0) {
+		return;
+	}
+	state.work_ops += static_cast<uint32_t>(
+	    std::min<uint64_t>(recorded_ops, UINT32_MAX - state.work_ops));
+	const auto now = Common::SteadyNs();
+	if (state.first_work_ns == 0) {
+		state.first_work_ns = now;
+	}
+	if (submitted + 1 != tick) {
+		return;
+	}
+	if (state.last_flush_ns != 0 && now - state.last_flush_ns < MinFlushGapNs) {
+		return;
+	}
+	const uint32_t min_ops = scheduler.Current().IsRendering() ? MinWorkOpsInPass : MinWorkOps;
+	if (state.work_ops < min_ops && now - state.first_work_ns < MaxHoldNs) {
+		return;
+	}
+	bool idle = master.IsFree(submitted);
+	if (!idle && (state.last_refresh_ns == 0 || now - state.last_refresh_ns >= RefreshIntervalNs)) {
+		state.last_refresh_ns = now;
+		master.Refresh();
+		idle = master.IsFree(submitted);
+	}
+	if (idle) {
+		state.last_flush_ns = now;
+		scheduler.Flush();
+	}
+}
+#endif
+
 void CommandProcessor::Execute(GpuOperation& operation) {
 	const Common::FrameProfile::Operation frame_stage(OperationStages[static_cast<size_t>(operation.kind)],
 	                                                  OperationKinds[static_cast<size_t>(operation.kind)]);
@@ -1349,10 +1421,30 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		}
 	}
 	m_renderer.GetBufferCache().SetStreamInPlace(operation.stream_in_place);
+#if defined(ANYPS5_KYTY)
+	const bool     submit_when_idle = operation.kind != GpuOperationKind::Callback;
+	const uint64_t work_ops_before  = submit_when_idle ? CommandRecorder::RecordedWorkOps() : 0;
+#endif
 	struct CommitWriteTicks {
-		BufferCache& buffers;
-		~CommitWriteTicks() { buffers.CommitWriteTicks(); }
-	} commit_write_ticks {m_renderer.GetBufferCache()};
+		RenderContext& renderer;
+#if defined(ANYPS5_KYTY)
+		uint64_t       work_ops_before;
+		bool           submit_when_idle;
+#endif
+		~CommitWriteTicks() {
+			renderer.GetBufferCache().CommitWriteTicks();
+#if defined(ANYPS5_KYTY)
+			if (submit_when_idle) {
+				MaybeSubmitWhenIdle(renderer.GetCommandScheduler(),
+				                    CommandRecorder::RecordedWorkOps() - work_ops_before);
+			}
+#endif
+		}
+	} commit_write_ticks {m_renderer
+#if defined(ANYPS5_KYTY)
+	                      , work_ops_before, submit_when_idle
+#endif
+	};
 	std::optional<GpuBreadcrumbs::OperationScope> crumb;
 	if (GpuBreadcrumbs::PerOperation() && GetScheduler().Recording()) {
 		crumb.emplace(GetScheduler(), OperationName(operation.kind), operation.submit_id,

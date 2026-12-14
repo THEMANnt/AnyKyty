@@ -269,6 +269,7 @@ public:
 		pipelineBarrier2(*dependency);
 	}
 	[[nodiscard]] static uint64_t RecordedBarriers() noexcept;
+	[[nodiscard]] static uint64_t RecordedWorkOps() noexcept;
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
 		if (m_stream == nullptr) {
@@ -728,7 +729,13 @@ public:
 private:
 	class StampAfter {
 	public:
-		StampAfter(const CommandRecorder& recorder, Common::FrameProfile::GpuOp op) noexcept: m_recorder(recorder), m_op(op) {}
+		StampAfter(const CommandRecorder& recorder, Common::FrameProfile::GpuOp op) noexcept
+		    : m_recorder(recorder), m_op(op) {
+			if (op == Common::FrameProfile::GpuOp::Draw ||
+			    op == Common::FrameProfile::GpuOp::Dispatch) {
+				CommandRecorder::NoteRecordedWorkOp();
+			}
+		}
 		~StampAfter() {
 			if (Common::FrameProfile::GpuOps()) [[unlikely]] m_recorder.StampGpu(m_op);
 		}
@@ -740,7 +747,8 @@ private:
 		Common::FrameProfile::GpuOp m_op;
 	};
 
-	void StampGpu(Common::FrameProfile::GpuOp op) const;
+	static void NoteRecordedWorkOp() noexcept;
+	void        StampGpu(Common::FrameProfile::GpuOp op) const;
 
 	vk::CommandBuffer m_direct = nullptr;
 	CommandStream*    m_stream = nullptr;
