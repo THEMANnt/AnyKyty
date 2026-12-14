@@ -77,11 +77,20 @@ void CommandChunkQueue::Recycle(ChunkPtr chunk) {
 namespace {
 
 thread_local uint64_t t_recorded_barriers = 0;
+thread_local uint64_t t_recorded_work_ops = 0;
 
 }
 
 uint64_t CommandRecorder::RecordedBarriers() noexcept {
 	return t_recorded_barriers;
+}
+
+uint64_t CommandRecorder::RecordedWorkOps() noexcept {
+	return t_recorded_work_ops;
+}
+
+void CommandRecorder::NoteRecordedWorkOp() noexcept {
+	++t_recorded_work_ops;
 }
 
 void CommandRecorder::StampGpu(Common::FrameProfile::GpuOp op) const {
