@@ -2000,6 +2000,11 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     constexpr int32_t Never = 0;
     constexpr int32_t Done = 1;
     constexpr int32_t Running = 2;
+    int32_t published = Never;
+    if (GuestCopyInUnsynced_nid_no_patch(&published, once, sizeof(published)) && published == Done) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return SCE_OK;
+    }
     std::unique_lock lock(sceOnceMutex);
     sceOnceChanged.wait(lock, [&] {
         return !sceOnceRunning.contains(once);
