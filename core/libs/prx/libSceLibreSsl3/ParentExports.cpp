@@ -540,9 +540,6 @@ APS5_EXPORT("WwU55zoaAME", libreSsl3Forward_X509_VERIFY_PARAM_set_hostflags_nid_
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_i2t_ASN1_OBJECT_nid_no_patch") "jmp *__imp_i2t_ASN1_OBJECT_nid_postfix(%rip)\n");
 APS5_EXPORT("X4-OCWkADJg", libreSsl3Forward_i2t_ASN1_OBJECT_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("libreSsl3Forward_sk_pop_nid_no_patch") "jmp *__imp_sk_pop_nid_postfix(%rip)\n");
-APS5_EXPORT("XCv0qOUtAu8", libreSsl3Forward_sk_pop_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("libreSsl3Forward_EVP_aes_192_cfb8_nid_no_patch") "jmp *__imp_EVP_aes_192_cfb8_nid_postfix(%rip)\n");
 APS5_EXPORT("XjdUq9LgZcU", libreSsl3Forward_EVP_aes_192_cfb8_nid_no_patch);
 
