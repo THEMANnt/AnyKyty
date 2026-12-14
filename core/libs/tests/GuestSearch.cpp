@@ -31,6 +31,11 @@ static int APS5_VABI Compare(const void* key, const void* record) {
     const int right = static_cast<const Record*>(record)->key;
     return (left > right) - (left < right);
 }
+static int answer = 0;
+static int APS5_VABI Fixed(const void*, const void*) {
+    ++calls;
+    return answer;
+}
 int main() {
     const std::array<Record, 6> records{{{1, "one"}, {3, "three"}, {5, "five"},
         {5, "duplicate"}, {7, "seven"}, {9, "nine"}}};
@@ -185,6 +190,19 @@ int main() {
         Require(lsearch_nid_postfix(&present, table.data(), readOnlyCount, sizeof(Record), Compare) == &table[1]);
         Require(rejectsKeepingErrno([&] { lsearch_nid_postfix(&absent, table.data(), readOnlyCount, sizeof(Record), Compare); }));
         Require(*readOnlyCount == 3 && std::memcmp(table.data(), saved.data(), sizeof(table)) == 0);
+        answer = -1;
+        calls = 0;
+        std::size_t appendCount = table.size();
+        const void* unmappedKey = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+        Require(rejectsKeepingErrno([&] { lsearch_nid_postfix(unmappedKey, table.data(), &appendCount, sizeof(Record), Fixed); }));
+        Require(appendCount == table.size() && calls == static_cast<int>(table.size()));
+        Require(std::memcmp(table.data(), saved.data(), sizeof(table)) == 0);
+        answer = 0;
+        Record staged{7, "staged"};
+        std::size_t emptyCount = 0;
+        calls = 0;
+        Require(rejectsKeepingErrno([&] { lsearch_nid_postfix(&staged, static_cast<Record*>(page), &emptyCount, sizeof(Record), Fixed); }));
+        Require(emptyCount == 1 && calls == 0 && *readOnlyCount == 3);
 #ifdef _WIN32
         VirtualFree(page, 0, MEM_RELEASE);
 #else
