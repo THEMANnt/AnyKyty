@@ -5402,6 +5402,67 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
+bool MaterializeDirectResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                                ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	if (!program.resource_tracking_complete || !program.srt_plan_complete) return false;
+	for (const auto& buffer: program.info.buffers) {
+		const auto* source = Source(program, buffer.source);
+		if (source == nullptr || source->indirect_descriptor.has_value() ||
+		    buffer.indirect_root != BufferResource::NoIndirectBuffer) {
+			return false;
+		}
+	}
+	for (const auto& image: program.info.images) {
+		const auto* source = Source(program, image.source);
+		if (source == nullptr || source->indirect_descriptor.has_value() ||
+		    image.indirect_root != ImageResource::NoIndirectImage || image.table_capacity != 0u ||
+		    image.mip_mode != ImageMipMode::None) {
+			return false;
+		}
+	}
+	for (const auto& sampler: program.info.samplers) {
+		const auto* source = Source(program, sampler.source);
+		if (source == nullptr || source->indirect_descriptor.has_value() || sampler.runtime_descriptor) {
+			return false;
+		}
+	}
+	if (program.info.buffers.empty() && program.info.images.empty() && program.info.samplers.empty()) {
+		snapshot       = {};
+		specialization = {};
+		return true;
+	}
+	snapshot = {};
+	if (!WalkSrt(program, runtime, snapshot.flattened_srt, nullptr)) return false;
+	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {
+		if (source >= program.descriptor_sources.size()) return false;
+		if (WalkedActive(program, source)) return WalkedDescriptor(program, source, value);
+		value             = {};
+		value.dword_count = program.descriptor_sources[source].dword_count;
+		return true;
+	};
+	snapshot.buffers.resize(program.info.buffers.size());
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		if (!evaluate(program.info.buffers[i].source, snapshot.buffers[i])) return false;
+	}
+	snapshot.images.resize(program.info.images.size());
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		const auto& image       = program.info.images[i];
+		const auto  active_view = image.skip_degamma && image.paired_view != ImageResource::NoIndirectImage
+		                              ? image.paired_view
+		                              : i;
+		if (!evaluate(image.source, snapshot.images[i])) return false;
+		if (!WalkedImageActive(program, active_view) || !ValidImageDescriptor(snapshot.images[i], image.r128)) {
+			snapshot.images[i].dwords.fill(0);
+		}
+	}
+	snapshot.samplers.resize(program.info.samplers.size());
+	for (uint32_t i = 0; i < program.info.samplers.size(); ++i) {
+		if (!evaluate(program.info.samplers[i].source, snapshot.samplers[i])) return false;
+	}
+	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	return SpecializeDirectResources(program, snapshot, specialization);
+}
+
 bool ImageDescriptorIsNull(const DescriptorValue& descriptor) {
 	return NullImageDescriptor(descriptor);
 }
