@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvForwarding.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -572,6 +573,8 @@ std::vector<Instruction> Parse(const std::vector<uint32_t>& spirv) {
 	}
 	return instructions;
 }
+
+std::vector<Instruction> Parse(const std::vector<uint32_t>&&) = delete;
 
 struct ServingHeap final: IR::ImageHeapSource {
 	std::array<IR::DescriptorValue, 1> kinds;
@@ -1430,6 +1433,646 @@ void CheckImageHeapOutliningWaveSplit() {
 	            g_name, heap_calls, has_subgroup_id ? 1 : 0, direct_calls, direct_compiled.spirv.size());
 }
 
+std::map<uint32_t, uint32_t> FunctionControls(const std::vector<Instruction>& instructions) {
+	std::map<uint32_t, uint32_t> controls;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 5u) controls[inst.words[2]] = inst.words[3];
+	}
+	return controls;
+}
+
+std::map<uint32_t, std::string> FunctionNames(const std::vector<Instruction>& instructions) {
+	std::map<uint32_t, std::string> names;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpName && inst.words.size() >= 3u) names[inst.words[1]] = ReadSpirvString(inst.words.subspan(2u));
+	}
+	return names;
+}
+
+bool FunctionBranchesBeforeLoad(const std::vector<Instruction>& instructions, uint32_t function_id) {
+	bool in_fn = false, in_entry = false;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u) {
+			in_fn = inst.words[2] == function_id;
+			continue;
+		}
+		if (!in_fn) continue;
+		if (inst.op == spv::OpFunctionEnd) break;
+		if (inst.op == spv::OpLabel) {
+			if (in_entry) return false;
+			in_entry = true;
+			continue;
+		}
+		if (!in_entry) continue;
+		if (inst.op == spv::OpLoad) return false;
+		if (inst.op == spv::OpBranchConditional) return true;
+	}
+	return false;
+}
+
+size_t CountOpInFunction(const std::vector<Instruction>& instructions, uint32_t function_id, spv::Op opcode) {
+	bool   in_fn = false;
+	size_t count = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u) {
+			in_fn = inst.words[2] == function_id;
+			continue;
+		}
+		if (!in_fn) continue;
+		if (inst.op == spv::OpFunctionEnd) break;
+		if (inst.op == opcode) ++count;
+	}
+	return count;
+}
+
+size_t CountSetupLoadsInFunction(const std::vector<Instruction>& insts, uint32_t function_id) {
+	std::map<uint32_t, uint32_t> ptr_storage;
+	std::map<uint32_t, uint32_t> value_type;
+	std::map<uint32_t, uint32_t> root_var;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpTypePointer && inst.words.size() >= 4u) {
+			ptr_storage[inst.words[1]] = inst.words[2];
+		} else if (inst.op == spv::OpVariable && inst.words.size() >= 4u) {
+			value_type[inst.words[2]] = inst.words[1];
+			root_var[inst.words[2]]   = inst.words[2];
+		} else if ((inst.op == spv::OpAccessChain || inst.op == spv::OpInBoundsAccessChain) && inst.words.size() >= 4u) {
+			value_type[inst.words[2]] = inst.words[1];
+			const auto it             = root_var.find(inst.words[3]);
+			root_var[inst.words[2]]   = it != root_var.end() ? it->second : inst.words[3];
+		} else if (inst.op == spv::OpFunctionParameter && inst.words.size() >= 3u) {
+			value_type[inst.words[2]] = inst.words[1];
+		}
+	}
+	bool   in_fn = false;
+	size_t count = 0;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u) {
+			in_fn = inst.words[2] == function_id;
+			continue;
+		}
+		if (!in_fn) continue;
+		if (inst.op == spv::OpFunctionEnd) break;
+		if (inst.op == spv::OpLoad && inst.words.size() >= 4u) {
+			const auto ptr     = inst.words[3];
+			const auto root_it = root_var.find(ptr);
+			const auto root    = root_it != root_var.end() ? root_it->second : ptr;
+			const auto type_it = value_type.find(root);
+			if (type_it == value_type.end()) continue;
+			const auto cls_it = ptr_storage.find(type_it->second);
+			if (cls_it == ptr_storage.end()) continue;
+			if (cls_it->second == spv::StorageClassUniform || cls_it->second == spv::StorageClassPushConstant ||
+			    cls_it->second == spv::StorageClassPrivate) {
+				++count;
+			}
+		}
+	}
+	return count;
+}
+
+void CheckLiveFormattedOutliningControlAndSetup() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	std::array<uint32_t, 16>    user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+
+	auto compile_code = [&](const std::vector<uint32_t>& code, uint64_t hash) {
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = hash;
+		options.dump_ir            = false;
+		options.emit_debug_info    = true;
+		options.user_data          = plan_user_data;
+		options.input_info.compute = &info;
+		const auto                 source     = Recompiler::PrepareShaderSource(code, options);
+		auto                       translated = Recompiler::TranslateProgram(source.decoded, options);
+		const auto                 plan       = IR::ExtractResourcePlan(translated.program);
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization specialization;
+		Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+		      "live formatted control: runtime compute buffer materializes");
+		const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+		Check(!compiled.spirv.empty(), "live formatted control: module compiles");
+		bool       valid    = false;
+		const auto messages = ValidationMessages(compiled.spirv, valid);
+		Check(valid, "live formatted control: module validates: " + messages);
+		return compiled.spirv;
+	};
+
+	{
+		const std::vector<uint32_t> code {
+		    0x34020082u,
+		    0xe00c1000u, 0x80000201u, 0xe00c1010u, 0x80000601u,
+		    0xe00c1020u, 0x80000a01u, 0xe00c1030u, 0x80000e01u,
+		    0xbf8c0000u,
+		    0xe01c1000u, 0x80010201u, 0xe01c1010u, 0x80010601u,
+		    0xe01c1020u, 0x80010a01u, 0xe01c1030u, 0x80010e01u,
+		    0xbf810000u,
+		};
+		const auto spirv    = compile_code(code, 0x51a4u);
+		const auto insts    = Parse(spirv);
+		const auto names    = FunctionNames(insts);
+		const auto controls = FunctionControls(insts);
+		uint32_t   load_fn = 0, store_fn = 0, decode_fn = 0, encode_fn = 0;
+		for (const auto& [id, name]: names) {
+			if (name.starts_with("load_live_formatted_")) load_fn = id;
+			if (name.starts_with("store_live_formatted_")) store_fn = id;
+			if (name == "decode_live_buffer_component") decode_fn = id;
+			if (name == "encode_formatted_buffer_d32") encode_fn = id;
+		}
+		Check(load_fn != 0u && store_fn != 0u && decode_fn != 0u && encode_fn != 0u,
+		      "live formatted control (4 calls): expected helpers emitted");
+		Check(controls.at(load_fn) == spv::FunctionControlMaskNone,
+		      "live formatted control (4 calls): load_live_formatted is MaskNone");
+		Check(controls.at(store_fn) == spv::FunctionControlMaskNone,
+		      "live formatted control (4 calls): store_live_formatted is MaskNone");
+		Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
+		      "live formatted control (4 calls): decode_live_buffer_component is not DontInline");
+		Check(controls.at(encode_fn) == spv::FunctionControlMaskNone,
+		      "live formatted control (4 calls): encode_formatted_buffer_d32 is not DontInline");
+		Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
+		      "live formatted control (4 calls): load_live_formatted emits 0 OpUMod");
+		Check(CountOpInFunction(insts, store_fn, spv::OpUMod) == 0u,
+		      "live formatted control (4 calls): store_live_formatted emits 0 OpUMod");
+		Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
+		      "live formatted control (4 calls): load_live_formatted hoists setup loads");
+		Check(CountSetupLoadsInFunction(insts, store_fn) == 0u,
+		      "live formatted control (4 calls): store_live_formatted hoists setup loads");
+		Check(FunctionBranchesBeforeLoad(insts, load_fn),
+		      "live formatted control (4 calls): load_live_formatted guards setup behind active");
+		Check(FunctionBranchesBeforeLoad(insts, store_fn),
+		      "live formatted control (4 calls): store_live_formatted guards setup behind active");
+	}
+	{
+		const std::vector<uint32_t> code {
+		    0x34020082u,
+		    0xe0001000u, 0x80000201u, 0xe0001010u, 0x80000301u,
+		    0xe0001020u, 0x80000401u, 0xe0001030u, 0x80000501u,
+		    0xbf8c0000u,
+		    0xe01c1000u, 0x80010201u,
+		    0xbf810000u,
+		};
+		const auto spirv = compile_code(code, 0x51a5u);
+		const auto insts = Parse(spirv);
+		const auto names = FunctionNames(insts);
+		uint32_t   load_fn = 0;
+		for (const auto& [id, name]: names) {
+			if (name.starts_with("load_live_formatted_")) load_fn = id;
+		}
+		Check(load_fn != 0u, "live formatted 1-component: emits load_live_formatted");
+		if (load_fn != 0u) {
+			Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
+			      "live formatted 1-component: emits 0 OpUMod");
+			Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
+			      "live formatted 1-component: hoists setup loads");
+		}
+	}
+	{
+		const std::vector<uint32_t> code {
+		    0x34020082u, 0x7e040280u,
+		    0xe00c1000u, 0x80000601u, 0x4a040506u,
+		    0xe00c1010u, 0x80000601u, 0x4a040506u,
+		    0xe00c1020u, 0x80000601u, 0x4a040506u,
+		    0xe00c1030u, 0x80000601u, 0x4a040506u,
+		    0xe00c1040u, 0x80000601u, 0x4a040506u,
+		    0xe00c1050u, 0x80000601u, 0x4a040506u,
+		    0xe00c1060u, 0x80000601u, 0x4a040506u,
+		    0xe00c1070u, 0x80000601u, 0x4a040506u,
+		    0xbf8c0000u,
+		    0xe01c1000u, 0x80010201u,
+		    0xbf810000u,
+		};
+		const auto spirv    = compile_code(code, 0x51a6u);
+		const auto insts    = Parse(spirv);
+		const auto names    = FunctionNames(insts);
+		const auto controls = FunctionControls(insts);
+		uint32_t   load_fn = 0, decode_fn = 0;
+		for (const auto& [id, name]: names) {
+			if (name.starts_with("load_live_formatted_")) load_fn = id;
+			if (name == "decode_live_buffer_component") decode_fn = id;
+		}
+		Check(load_fn != 0u && decode_fn != 0u, "live formatted control (8 calls): helpers emitted");
+		if (load_fn != 0u && decode_fn != 0u) {
+			Check(controls.at(load_fn) == spv::FunctionControlMaskNone,
+			      "live formatted control (8 calls): load_live_formatted stays MaskNone");
+			Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
+			      "live formatted control (8 calls): decode_live_buffer_component stays MaskNone");
+			Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
+			      "live formatted control (8 calls): load_live_formatted emits 0 OpUMod");
+			Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
+			      "live formatted control (8 calls): load_live_formatted hoists setup loads");
+		}
+	}
+	{
+		const std::vector<uint32_t> code {
+		    0x34020082u,
+		    0x7e080280u, 0x7e0a0280u,
+		    0xdc308000u, 0x067d0004u,
+		    0xbf8c3f70u,
+		    0xe00c1000u, 0x80000201u, 0xe00c1010u, 0x80000a01u,
+		    0xbf8c0000u,
+		    0x4a040506u,
+		    0xe01c1000u, 0x80010201u,
+		    0xbf810000u,
+		};
+		const auto spirv    = compile_code(code, 0x51a7u);
+		const auto insts    = Parse(spirv);
+		const auto names    = FunctionNames(insts);
+		const auto controls = FunctionControls(insts);
+		bool       saw_bda  = false;
+		for (const auto& [id, name]: names) {
+			if (name.starts_with("bda_") || name.starts_with("get_bda_pointer")) {
+				saw_bda = true;
+				Check(controls.at(id) == spv::FunctionControlMaskNone,
+				      "live formatted + BDA: " + name + " must not be DontInline");
+			}
+		}
+		Check(saw_bda, "live formatted + BDA: BDA helper emitted");
+	}
+}
+
+void CheckImageHeapNonUniformAndNoSubgroupInHelper() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	auto make_code = [](uint32_t samples) {
+		const uint32_t fwd_words  = 6u + samples * 7u;
+		const uint32_t back_words = static_cast<uint32_t>(-static_cast<int32_t>(8u + samples * 7u)) & 0xffffu;
+		std::vector<uint32_t> code {
+		    0xf4080600u, 0xfa000100u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+		    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf840000u | fwd_words,
+		    0x8f248503u, 0xf40c0200u, 0x48000000u, 0xbf8cc07fu,
+		};
+		for (uint32_t i = 0; i < samples; ++i) {
+			code.insert(code.end(), {0xf09c0f08u, 0x00c20004u + (i & 3u), 0xbf8c3f70u, 0x3a100108u, 0x3a120309u,
+			                         0x3a14050au, 0x3a16070bu});
+		}
+		code.insert(code.end(), {0x80038103u, 0xbf820000u | back_words, 0xe0781000u, 0x80010806u, 0xbf810000u});
+		return code;
+	};
+	for (const uint32_t samples: {4u, 8u}) {
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x4eb4u + samples;
+		options.dump_ir            = false;
+		options.emit_debug_info    = true;
+		options.user_data          = plan_user_data;
+		options.input_info.compute = &info;
+		options.generic_graphics   = true;
+		const auto source     = Recompiler::PrepareShaderSource(make_code(samples), options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		auto       plan       = IR::ExtractResourcePlan(translated.program);
+		auto&      indirect   = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+		indirect->table_source  = plan.info.buffers.front().source;
+		indirect->table_scalar  = true;
+		indirect->table_array   = false;
+		indirect->table_maximum = 2u;
+		plan.info.images.front().dimension    = Recompiler::Decoder::ImageDimension::Dim2DArray;
+		translated.program.descriptor_sources = plan.descriptor_sources;
+		IR::ResourceSpecialization shape;
+		plan.stage          = ShaderType::Pixel;
+		const char* reason  = nullptr;
+		const bool  accepted = IR::GenericGraphicsShape(plan, shape, &reason);
+		plan.stage          = ShaderType::Compute;
+		Check(accepted, std::string("image heap nonuniform: generic form accepted: ") + (reason ? reason : ""));
+		if (!accepted) continue;
+		const auto compiled = Recompiler::CompileProgram(std::move(translated), options, shape, 0);
+		Check(!compiled.spirv.empty(), "image heap nonuniform: compiles");
+		bool       valid    = false;
+		const auto messages = ValidationMessages(compiled.spirv, valid);
+		Check(valid, "image heap nonuniform: validates: " + messages);
+		const auto insts    = Parse(compiled.spirv);
+		const auto names    = FunctionNames(insts);
+		const auto controls = FunctionControls(insts);
+		uint32_t   helper   = 0;
+		for (const auto& [id, name]: names) {
+			if (name == "sample_image_heap") helper = id;
+		}
+		Check(helper != 0u, "image heap nonuniform: sample_image_heap emitted");
+		Check(controls.at(helper) == spv::FunctionControlMaskNone,
+		      "image heap nonuniform: sample_image_heap stays MaskNone");
+		Check(CountOpInFunction(insts, helper, spv::OpGroupNonUniformBroadcastFirst) == 0u &&
+		          CountOpInFunction(insts, helper, spv::OpGroupNonUniformElect) == 0u,
+		      "image heap nonuniform: no subgroup ops inside sample_image_heap");
+		std::map<uint32_t, bool> nonuniform;
+		std::map<uint32_t, uint32_t> uc_img_ptrs;
+		std::map<uint32_t, uint32_t> ptr_storage;
+		std::map<uint32_t, uint32_t> type_ops;
+		for (const auto& inst: insts) {
+			if (inst.op == spv::OpDecorate && inst.words.size() >= 3u && inst.words[2] == spv::DecorationNonUniform) {
+				nonuniform[inst.words[1]] = true;
+			}
+			if (inst.op == spv::OpTypeImage && inst.words.size() >= 2u) type_ops[inst.words[1]] = inst.op;
+			if (inst.op == spv::OpTypePointer && inst.words.size() >= 4u) {
+				ptr_storage[inst.words[1]] = inst.words[2];
+				if (inst.words[2] == spv::StorageClassUniformConstant && type_ops[inst.words[3]] == spv::OpTypeImage) {
+					uc_img_ptrs[inst.words[1]] = 1u;
+				}
+			}
+		}
+		bool   in_fn = false;
+		size_t access_chains = 0, missing_nonuniform = 0;
+		for (const auto& inst: insts) {
+			if (inst.op == spv::OpFunction && inst.words.size() >= 3u) {
+				in_fn = inst.words[2] == helper;
+				continue;
+			}
+			if (!in_fn) continue;
+			if (inst.op == spv::OpFunctionEnd) break;
+			if (inst.op == spv::OpAccessChain && inst.words.size() >= 4u && uc_img_ptrs[inst.words[1]] != 0u) {
+				++access_chains;
+				if (!nonuniform[inst.words[2]]) ++missing_nonuniform;
+			}
+		}
+		Check(access_chains > 0u && missing_nonuniform == 0u,
+		      "image heap nonuniform: OpAccessChain into image descriptor array is decorated NonUniform");
+	}
+}
+
+void CheckLiveFormattedOutliningWaveSplitWithLds() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 32;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	info.lds_size_dwords    = 256;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0x7d040080u,
+	    0xbe90246au,
+	    0xbf840009u,
+	    0xe00c1000u, 0x80000201u,
+	    0xe00c1010u, 0x80000601u,
+	    0xbf8c0000u,
+	    0x4a040506u,
+	    0xd8340000u, 0x00000201u,
+	    0xbf8cc07fu,
+	    0x88fe106au,
+	    0xe01c1000u, 0x80010201u,
+	    0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a8u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted wave-split with LDS: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted wave-split with LDS: compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted wave-split with LDS: validates: " + messages);
+	const auto insts           = Parse(compiled.spirv);
+	const auto names           = FunctionNames(insts);
+	uint32_t   load_fn         = 0;
+	for (const auto& [id, name]: names) {
+		if (name.starts_with("load_live_formatted_")) load_fn = id;
+	}
+	bool has_subgroup_id = false;
+	bool has_helper_call = false;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpDecorate && inst.words.size() >= 4u &&
+		    inst.words[2] == spv::DecorationBuiltIn && inst.words[3] == spv::BuiltInSubgroupId) {
+			has_subgroup_id = true;
+		}
+		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 4u && inst.words[3] == load_fn) {
+			has_helper_call = true;
+		}
+	}
+	Check(load_fn != 0u && has_helper_call,
+	      "live formatted wave-split with LDS: emits and calls load_live_formatted");
+	Check(has_subgroup_id, "live formatted wave-split with LDS: splits across subgroups");
+}
+
+void CheckDirectImageNoCoordHoist() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {0x7e020280u, 0xf0001f08u, 0x00000200u, 0xbf8c3f70u,
+	                                  0xe0780000u, 0x80020200u, 0xbf810000u};
+	std::vector<uint32_t> user(16, 0u);
+	const auto            tex = MakeTexture(TextureA, Format8888);
+	std::ranges::copy(tex, user.begin());
+	user[8]  = static_cast<uint32_t>(TextureB);
+	user[9]  = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[10] = 512u;
+	user[11] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a9u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = user;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	Check(translated.program.info.images.size() == 1u &&
+	          translated.program.info.images.front().indirect_resources.empty(),
+	      "direct image no coord hoist: direct single-arm image");
+	IR::ResourceSpecialization specialization;
+	specialization.images.resize(translated.program.info.images.size());
+	specialization.buffers.resize(translated.program.info.buffers.size());
+	if (!specialization.images.empty()) {
+		specialization.images[0].dimension     = Recompiler::Decoder::ImageDimension::Dim2D;
+		specialization.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+	}
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "direct image no coord hoist: compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "direct image no coord hoist: validates: " + messages);
+	const auto insts = Parse(compiled.spirv);
+	std::map<uint32_t, uint32_t> type_ops;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpTypeImage && inst.words.size() >= 2u) type_ops[inst.words[1]] = inst.op;
+	}
+	uint32_t main_fn = 0;
+	for (const auto& inst: insts) {
+		if (inst.op == spv::OpEntryPoint && inst.words.size() >= 3u) {
+			main_fn = inst.words[2];
+			break;
+		}
+	}
+	Check(main_fn != 0u, "direct image no coord hoist: entry point found");
+	bool                       in_main = false;
+	std::map<uint32_t, size_t> def_idx;
+	size_t                     img_load_idx = SIZE_MAX, coord_idx = SIZE_MAX;
+	for (size_t i = 0; i < insts.size(); ++i) {
+		const auto& inst = insts[i];
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u) {
+			in_main = inst.words[2] == main_fn;
+			continue;
+		}
+		if (!in_main) continue;
+		if (inst.op == spv::OpFunctionEnd) break;
+		if (inst.op == spv::OpLoad && inst.words.size() >= 4u && type_ops[inst.words[1]] == spv::OpTypeImage &&
+		    img_load_idx == SIZE_MAX) {
+			img_load_idx = i;
+		}
+		if ((inst.op == spv::OpCompositeConstruct || inst.op == spv::OpBitcast || inst.op == spv::OpVectorShuffle) &&
+		    inst.words.size() >= 3u) {
+			def_idx[inst.words[2]] = i;
+		}
+		if (inst.op == spv::OpImageFetch && inst.words.size() >= 5u) {
+			if (const auto it = def_idx.find(inst.words[4]); it != def_idx.end()) {
+				coord_idx = it->second;
+			}
+		}
+	}
+	Check(img_load_idx != SIZE_MAX && coord_idx != SIZE_MAX && img_load_idx < coord_idx,
+	      "direct image no coord hoist: image OpLoad precedes coord construction");
+}
+
+void CheckForwardingDoesNotMergeMutableHelperCalls() {
+	enum class Mode {
+		StoreBetween,
+		BarrierBetween,
+		VolatileLoad,
+		CoherentBuffer,
+		PureReadOnly,
+	};
+	auto build_module = [](Mode mode) {
+		std::vector<uint32_t> words {spv::MagicNumber, 0x00010300u, 0u, 42u, 0u};
+		auto emit = [&](uint32_t op, std::initializer_list<uint32_t> ops) {
+			words.push_back((static_cast<uint32_t>(ops.size() + 1u) << spv::WordCountShift) | op);
+			words.insert(words.end(), ops.begin(), ops.end());
+		};
+		const uint32_t t_void = 1, t_u32 = 2, t_rt = 3, t_blk = 4, t_ptr_sb_blk = 5, t_ptr_sb_u32 = 6;
+		const uint32_t t_ptr_priv_u32 = 7, t_fn_main = 8, t_fn_read = 9;
+		const uint32_t c0 = 10, c1 = 11, c2 = 12;
+		const uint32_t v_buf = 13, v_priv = 14;
+		const uint32_t f_main = 15, l_main = 16, f_read = 17, p_idx = 18, l_read = 19;
+		const uint32_t r_ptr = 20, r_val = 21;
+		const uint32_t m_a = 22, m_b = 23, m_sum = 24, m_sptr = 25;
+
+		emit(spv::OpCapability, {spv::CapabilityShader});
+		emit(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+		emit(spv::OpEntryPoint, {spv::ExecutionModelGLCompute, f_main, 0x6e69616du, 0u});
+		emit(spv::OpExecutionMode, {f_main, spv::ExecutionModeLocalSize, 1u, 1u, 1u});
+		emit(spv::OpDecorate, {t_rt, spv::DecorationArrayStride, 4u});
+		emit(spv::OpMemberDecorate, {t_blk, 0u, spv::DecorationOffset, 0u});
+		emit(spv::OpDecorate, {t_blk, spv::DecorationBlock});
+		emit(spv::OpDecorate, {v_buf, spv::DecorationDescriptorSet, 0u});
+		emit(spv::OpDecorate, {v_buf, spv::DecorationBinding, 0u});
+		if (mode == Mode::CoherentBuffer) {
+			emit(spv::OpDecorate, {v_buf, spv::DecorationCoherent});
+		}
+		emit(spv::OpTypeVoid, {t_void});
+		emit(spv::OpTypeInt, {t_u32, 32u, 0u});
+		emit(spv::OpTypeRuntimeArray, {t_rt, t_u32});
+		emit(spv::OpTypeStruct, {t_blk, t_rt});
+		emit(spv::OpTypePointer, {t_ptr_sb_blk, spv::StorageClassStorageBuffer, t_blk});
+		emit(spv::OpTypePointer, {t_ptr_sb_u32, spv::StorageClassStorageBuffer, t_u32});
+		emit(spv::OpTypePointer, {t_ptr_priv_u32, spv::StorageClassPrivate, t_u32});
+		emit(spv::OpTypeFunction, {t_fn_main, t_void});
+		emit(spv::OpTypeFunction, {t_fn_read, t_u32, t_u32});
+		emit(spv::OpConstant, {t_u32, c0, 0u});
+		emit(spv::OpConstant, {t_u32, c1, 1u});
+		emit(spv::OpConstant, {t_u32, c2, 2u});
+		emit(spv::OpVariable, {t_ptr_sb_blk, v_buf, spv::StorageClassStorageBuffer});
+		emit(spv::OpVariable, {t_ptr_priv_u32, v_priv, spv::StorageClassPrivate});
+
+		emit(spv::OpFunction, {t_u32, f_read, spv::FunctionControlMaskNone, t_fn_read});
+		emit(spv::OpFunctionParameter, {t_u32, p_idx});
+		emit(spv::OpLabel, {l_read});
+		emit(spv::OpAccessChain, {t_ptr_sb_u32, r_ptr, v_buf, c0, p_idx});
+		if (mode == Mode::VolatileLoad) {
+			emit(spv::OpLoad, {t_u32, r_val, r_ptr, spv::MemoryAccessVolatileMask});
+		} else {
+			emit(spv::OpLoad, {t_u32, r_val, r_ptr});
+		}
+		emit(spv::OpReturnValue, {r_val});
+		emit(spv::OpFunctionEnd, {});
+
+		emit(spv::OpFunction, {t_void, f_main, spv::FunctionControlMaskNone, t_fn_main});
+		emit(spv::OpLabel, {l_main});
+		emit(spv::OpFunctionCall, {t_u32, m_a, f_read, c0});
+		if (mode == Mode::StoreBetween) {
+			emit(spv::OpAccessChain, {t_ptr_sb_u32, m_sptr, v_buf, c0, c1});
+			emit(spv::OpStore, {m_sptr, m_a});
+		} else if (mode == Mode::BarrierBetween) {
+			emit(spv::OpControlBarrier, {c2, c2, c0});
+		}
+		emit(spv::OpFunctionCall, {t_u32, m_b, f_read, c0});
+		emit(spv::OpIAdd, {t_u32, m_sum, m_a, m_b});
+		emit(spv::OpStore, {v_priv, m_sum});
+		emit(spv::OpReturn, {});
+		emit(spv::OpFunctionEnd, {});
+		return std::pair {words, f_main};
+	};
+
+	const struct {
+		Mode        mode;
+		size_t      expected_calls;
+		const char* label;
+	} cases[] {
+	    {Mode::StoreBetween, 2u, "forwarding mutable helper: OpStore prevents GVN merge"},
+	    {Mode::BarrierBetween, 2u, "forwarding mutable helper: OpControlBarrier prevents GVN merge"},
+	    {Mode::VolatileLoad, 2u, "forwarding mutable helper: Volatile OpLoad prevents GVN merge"},
+	    {Mode::CoherentBuffer, 2u, "forwarding mutable helper: Coherent buffer prevents GVN merge"},
+	    {Mode::PureReadOnly, 1u, "forwarding mutable helper: read-only non-coherent helper still merges"},
+	};
+	for (const auto& entry: cases) {
+		auto [module, main_fn] = build_module(entry.mode);
+		Recompiler::Spirv::ForwardMaskedSelects(module, 0u, 0u);
+		bool       valid    = false;
+		const auto messages = ValidationMessages(module, valid);
+		Check(valid, std::string(entry.label) + ": validates: " + messages);
+		const auto insts = Parse(module);
+		Check(CountOpInFunction(insts, main_fn, spv::OpFunctionCall) == entry.expected_calls, entry.label);
+	}
+}
+
 }
 
 int main() {
@@ -1453,6 +2096,11 @@ int main() {
 		CheckLiveFormattedOutliningDualLane();
 		CheckImageHeapOutliningD16();
 		CheckImageHeapOutliningWaveSplit();
+		CheckLiveFormattedOutliningControlAndSetup();
+		CheckImageHeapNonUniformAndNoSubgroupInHelper();
+		CheckLiveFormattedOutliningWaveSplitWithLds();
+		CheckDirectImageNoCoordHoist();
+		CheckForwardingDoesNotMergeMutableHelperCalls();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

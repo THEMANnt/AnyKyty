@@ -309,6 +309,9 @@ struct EmitterState {
 		std::array<uint32_t, 4> inv {};
 		std::array<uint32_t, 4> convert {};
 		std::array<uint32_t, 4> constant {};
+		std::array<uint32_t, 4> store_kind {};
+		std::array<uint32_t, 4> store_size {};
+		std::array<uint32_t, 4> store_offset {};
 	};
 	std::vector<LiveFormat>                         live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
@@ -349,7 +352,6 @@ struct EmitterState {
 	struct ImageHeapHelperKey {
 		uint32_t root_resource   = 0;
 		bool     is_sample       = false;
-		bool     marked          = true;
 		bool     sampler_dynamic = false;
 		uint32_t sampler_float   = 0;
 		uint32_t sampler_int     = 0;
@@ -359,8 +361,12 @@ struct EmitterState {
 		uint32_t component_count = 4u;
 		auto operator<=>(const ImageHeapHelperKey&) const = default;
 	};
-	bool                                             outline_live_format     = false;
-	std::map<LiveFormatHelperKey, uint32_t>          live_format_helpers;
+	struct LiveFormatHelperEntry {
+		uint32_t function     = 0;
+		uint32_t binding_type = 0;
+	};
+	std::map<LiveFormatHelperKey, LiveFormatHelperEntry> live_format_helpers;
+	std::map<std::array<uint32_t, 4>, uint32_t>      live_format_binding_values;
 	std::map<ImageHeapHelperKey, uint32_t>           image_heap_helpers;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
@@ -506,9 +512,8 @@ inline void EmitLabel(EmitterState& state, uint32_t label) {
 uint32_t TypeId(EmitterState& state, IR::Type type);
 
 inline spv::FunctionControlMask SharedHelperControl(const EmitterState& state) {
-	return (state.program.inlined_call_entries.empty() && !state.outline_live_format)
-	           ? spv::FunctionControlMaskNone
-	           : spv::FunctionControlDontInlineMask;
+	return state.program.inlined_call_entries.empty() ? spv::FunctionControlMaskNone
+	                                                  : spv::FunctionControlDontInlineMask;
 }
 
 template <spv::Op opcode, IR::Type type, typename... Args>
