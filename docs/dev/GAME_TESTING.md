@@ -89,7 +89,7 @@ cmd /c '.\app.exe > run.log 2>&1'
 
 A compositor or window capture can lag behind the title's rendered frames. An unchanged capture alone does not establish a hang, and an advancing present counter does not establish that the captured scene is current. Record the capture method and request/file times; compare visible animation or a scene transition before treating an image as evidence of progress or a stall.
 
-For a native frame, use the [screenshot key](../user/USAGE.md#screenshots) or set `APS5_SCREENSHOT_TRIGGER` before launch and create a regular file at that path to request the next presented frame. The process consumes the file; recreate it for another request and use a separate path per process. `ANYPS5_SCREENSHOTS` selects the PNG directory. The trigger works with `APS5_NO_PAD_INPUT=1`, so a capture need not change the input or focus the window. A native PNG records the game's display buffer, not physical monitor scan-out.
+For a native frame, use the [screenshot key](../user/USAGE.md#screenshots). The PNG captures the display buffer before scaling.
 
 Keep screenshot requests outside a timed comparison window: readback and PNG encoding add work. If a window capture and a native frame disagree, retain both with their times and report the uncertainty rather than using either alone to diagnose a freeze.
 
@@ -119,7 +119,7 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
   none were recorded, collect a longer window with at least two presents before retrying.
   Slices must overlap the window by a positive duration. A slice starting at the end of the window is omitted.
   Present markers at either boundary are included, including in a zero-width time window.
-  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
+  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of a collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
 
