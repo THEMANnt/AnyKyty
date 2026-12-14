@@ -251,6 +251,7 @@ struct PipelineCacheTestAccess {
 		module.specialization                = specialization;
 		program.modules.push_back(std::move(module));
 		auto [it, inserted] = cache.m_program_cache.emplace(key, std::move(program));
+		cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
 		return &it->second.modules.front();
 	}
 	static const ShaderModule* GetGenericGraphicsProgramUnlocked(
@@ -258,7 +259,7 @@ struct PipelineCacheTestAccess {
 	    uint32_t& push_data_cursor) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
 		cache.LockPrograms();
-		const auto* result = cache.GetProgram(params, input, push_data_cursor, true);
+		const auto* result = cache.GetProgram(params, input, push_data_cursor, GraphicsProgramMode::GenericOnly);
 		cache.UnlockPrograms();
 		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
 		return result;
@@ -308,7 +309,9 @@ struct PipelineCacheTestAccess {
 	static bool ResolveGraphics(PipelineCache& cache, const HW::Context& context, const HW::UserConfig& user_config,
 	                            const HW::Shader& shaders, DrawRenderState& state, bool prefer_generic)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		return cache.ResolveGraphicsPrograms(context, user_config, shaders, state, nullptr, prefer_generic);
+		return cache.ResolveGraphicsPrograms(
+		    context, user_config, shaders, state, nullptr,
+		    prefer_generic ? GraphicsProgramMode::GenericOnly : GraphicsProgramMode::ExactOnly);
 	}
 	static const ShaderModule* SeedGraphicsProgram(
 	    PipelineCache& cache, const ShaderParams& params, const ShaderPixelInputInfo& input,
@@ -341,17 +344,27 @@ struct PipelineCacheTestAccess {
 		module.specialization = specialization;
 		program.modules.push_back(std::move(module));
 		auto [it, inserted] = cache.m_program_cache.insert_or_assign(key, std::move(program));
+		if (generic_graphics) {
+			cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
+		}
 		return &it->second.modules.front();
 	}
 	static const ShaderModule* GetGraphicsProgramUnlocked(
 	    PipelineCache& cache, const ShaderParams& params, ShaderPixelInputInfo& input, uint32_t& push_data_cursor,
-	    bool prefer_generic) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	    GraphicsProgramMode mode) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
 		cache.LockPrograms();
-		const auto* result = cache.GetProgram(params, input, push_data_cursor, prefer_generic);
+		const auto* result = cache.GetProgram(params, input, push_data_cursor, mode);
 		cache.UnlockPrograms();
 		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
 		return result;
+	}
+	static const ShaderModule* GetGraphicsProgramUnlocked(
+	    PipelineCache& cache, const ShaderParams& params, ShaderPixelInputInfo& input, uint32_t& push_data_cursor,
+	    bool prefer_generic) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		return GetGraphicsProgramUnlocked(
+		    cache, params, input, push_data_cursor,
+		    prefer_generic ? GraphicsProgramMode::GenericOnly : GraphicsProgramMode::ExactOnly);
 	}
 	struct MemoryOverrideState {
 		bool     enabled        = false;
@@ -2713,6 +2726,21 @@ void GraphicsDeferredCpuFlatReadUnlocksProgramLock(GraphicContext& graphics) {
 	run_case(true, true, cpu_addr, 0x77771234u);
 	run_case(false, true, cpu_addr, 0x77775678u);
 	run_case(true, false, gpu_addr, 0x88881234u);
+	{
+		ShaderPixelInputInfo input {};
+		const std::array<uint32_t, 4> user {static_cast<uint32_t>(cpu_addr), static_cast<uint32_t>(cpu_addr >> 32u),
+		                                    static_cast<uint32_t>(sharp_addr),
+		                                    static_cast<uint32_t>(sharp_addr >> 32u)};
+		ShaderParams params;
+		params.hash = 0x77770009ull;
+		std::copy_n(user.data(), user.size(), params.user_data.data());
+		params.user_data_count = static_cast<uint32_t>(user.size());
+		uint32_t    cursor     = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Pixel);
+		const auto* mod        = Access::GetGraphicsProgramUnlocked(renderer.GetPipelineCache(), params, input, cursor,
+		                                                            GraphicsProgramMode::PreferExact);
+		Check(mod != nullptr && !mod->info.bindings.generic_graphics && mod->id == 0x77770003ull,
+		      "PreferExact selects cached exact graphics module over also-present generic module");
+	}
 }
 #endif
 

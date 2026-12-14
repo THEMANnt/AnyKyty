@@ -1241,6 +1241,9 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			program->second.modules.push_back(std::move(record.module));
 			program->second.modules.back().plan      = program->second.resource_plan.get();
 			program->second.modules.back().held_plan = program->second.resource_plan;
+			if (program->second.modules.back().info.bindings.generic_graphics) {
+				m_has_generic_graphics.store(true, std::memory_order_relaxed);
+			}
 			break;
 		}
 		case StoreRecordKind::TableModule: {

@@ -635,6 +635,12 @@ enum class PipelineRetention : uint8_t {
 	ReleaseSaved,
 };
 
+enum class GraphicsProgramMode : uint8_t {
+	ExactOnly,
+	PreferExact,
+	GenericOnly,
+};
+
 class PipelineCache {
 public:
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
@@ -679,7 +685,8 @@ public:
 		uint64_t                float_modes_generation = 0;
 	};
 
-	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state, bool prefer_generic = true);
+	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
+	                         GraphicsProgramMode mode = GraphicsProgramMode::PreferExact);
 	bool GetGraphicsProgramsAhead(const HW::Context& context, const HW::UserConfig& user_config,
 	                              const HW::Shader& shaders, DrawRenderState& state,
 	                              ProgramResolution& ahead);
@@ -716,6 +723,12 @@ public:
 	                              const DrawTargets& targets, bool allow_async = false,
 	                              bool native_bindings = false, bool ready_only = false,
 	                              MeshLayerWindow layer_window = {});
+	Pipeline* TryReadyExactGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                                        const DrawTargets& targets);
+	[[nodiscard]] bool HasGenericGraphicsFallback(const DrawRenderState& state);
+	[[nodiscard]] bool HasGenericGraphicsModules() const noexcept {
+		return m_has_generic_graphics.load(std::memory_order_relaxed);
+	}
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
 	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
@@ -921,6 +934,7 @@ private:
 	bool                                   m_runtime_samplers KYTY_GUARDED_BY(m_program_lock) = false;
 	std::unordered_set<uint64_t>           m_runtime_sampler_logged KYTY_GUARDED_BY(m_program_lock);
 	std::unordered_set<uint64_t>           m_generic_unbound_logged KYTY_GUARDED_BY(m_program_lock);
+	std::atomic_bool                       m_has_generic_graphics {false};
 	bool                                   m_queue_only KYTY_GUARDED_BY(m_program_lock)      = false;
 	bool                                   m_queued KYTY_GUARDED_BY(m_program_lock)          = false;
 	vk::PipelineCache             m_driver_cache = nullptr;
@@ -991,21 +1005,33 @@ private:
 	ShaderStoreWriter m_store;
 	std::jthread      m_driver_cache_timer;
 
+	enum class GraphicsReadyMode : uint8_t {
+		Build,
+		ReadyOrWaitManifest,
+		ReadyNonBlocking,
+	};
+	Pipeline* GetGraphicsPipelineImpl(const CommandBuffer& command, const DrawRenderState& state,
+	                                  const DrawTargets& targets, bool allow_async, bool native_bindings,
+	                                  GraphicsReadyMode ready_mode, MeshLayerWindow layer_window);
 	bool ResolveGraphicsPrograms(const HW::Context& context, const HW::UserConfig& user_config,
 	                             const HW::Shader& shaders, DrawRenderState& state,
-	                             ProgramResolution* ahead, bool prefer_generic = true);
+	                             ProgramResolution* ahead, GraphicsProgramMode mode = GraphicsProgramMode::PreferExact);
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
-	                               uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
+	                               uint32_t& push_data_cursor,
+	                               GraphicsProgramMode mode = GraphicsProgramMode::PreferExact) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeBufferProgram(const ShaderParams& params, InputInfo& input_info,
-	                                            uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
+	                                            uint32_t& push_data_cursor,
+	                                            GraphicsProgramMode mode = GraphicsProgramMode::PreferExact) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeSamplerProgram(const ShaderParams& params, InputInfo& input_info,
-	                                             uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
+	                                             uint32_t& push_data_cursor,
+	                                             GraphicsProgramMode mode = GraphicsProgramMode::PreferExact) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetAhead(const ShaderParams& params, InputInfo& input_info,
-	                             uint32_t& push_data_cursor, ProgramResolution& ahead)
+	                             uint32_t& push_data_cursor, ProgramResolution& ahead,
+	                             bool force_generic = false)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS;
 #if defined(ANYPS5_KYTY)
 	const ShaderModule* RestoreLinkedModule(const ProgramKey& key, Program& program,
