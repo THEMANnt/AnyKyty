@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <source_location>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -145,10 +147,25 @@ struct TempWorkDir {
         original = std::filesystem::current_path();
         tempDir = original / ("appcontent-bounds-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         Require(std::filesystem::create_directories(tempDir));
+        const std::filesystem::path entitlementsPath = tempDir / "entitlements.ini";
+        {
+            std::ofstream file(entitlementsPath);
+            Require(file.good());
+        }
+#ifdef _WIN32
+        Require(_wputenv_s(L"ANYPS5_ENTITLEMENTS", entitlementsPath.c_str()) == 0);
+#else
+        Require(setenv("ANYPS5_ENTITLEMENTS", entitlementsPath.c_str(), 1) == 0);
+#endif
         std::filesystem::current_path(tempDir);
     }
 
     ~TempWorkDir() {
+#ifdef _WIN32
+        _wputenv_s(L"ANYPS5_ENTITLEMENTS", L"");
+#else
+        unsetenv("ANYPS5_ENTITLEMENTS");
+#endif
         std::error_code ec;
         std::filesystem::current_path(original, ec);
         std::filesystem::remove_all(tempDir, ec);
@@ -257,12 +274,12 @@ void CheckLabelAndMountBounds(const GuardSpan& span, const ReadOnlyPage& ro) {
     *exactSpace = 12345u;
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(span.Straddle<AppContentMountPoint>(), exactSpace) == kErrParameter);
 
-    std::memset(exactMount, 0, sizeof(AppContentMountPoint));
-    std::memcpy(exactMount->data, "/download1", 11);
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(exactMount, span.Straddle<std::size_t>()) == kErrParameter);
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(exactMount, reinterpret_cast<std::size_t*>(ro.base)) == kErrParameter);
+    AppContentMountPoint downloadMount{};
+    std::memcpy(downloadMount.data, "/download1", 11);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&downloadMount, span.Straddle<std::size_t>()) == kErrParameter);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&downloadMount, reinterpret_cast<std::size_t*>(ro.base)) == kErrParameter);
     Require(ro.IsIntact(sizeof(std::size_t)));
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(exactMount, exactSpace) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&downloadMount, exactSpace) == 0);
     Require(*exactSpace == 0u);
 
     Require(sceAppContentTemporaryDataMount2(1u, span.Straddle<AppContentMountPoint>()) == kErrParameter);
@@ -272,13 +289,14 @@ void CheckLabelAndMountBounds(const GuardSpan& span, const ReadOnlyPage& ro) {
     Require(sceAppContentTemporaryDataMount2(1u, exactMount) == 0);
     Require(std::strncmp(exactMount->data, "/temp0", sizeof(exactMount->data)) == 0);
 
+    const AppContentMountPoint tempMount = *exactMount;
     Require(sceAppContentTemporaryDataGetAvailableSpaceKb(span.Straddle<AppContentMountPoint>(), exactSpace) == kErrParameter);
-    Require(sceAppContentTemporaryDataGetAvailableSpaceKb(exactMount, span.Straddle<std::size_t>()) == kErrParameter);
-    Require(sceAppContentTemporaryDataGetAvailableSpaceKb(exactMount, reinterpret_cast<std::size_t*>(ro.base)) == kErrParameter);
+    Require(sceAppContentTemporaryDataGetAvailableSpaceKb(&tempMount, span.Straddle<std::size_t>()) == kErrParameter);
+    Require(sceAppContentTemporaryDataGetAvailableSpaceKb(&tempMount, reinterpret_cast<std::size_t*>(ro.base)) == kErrParameter);
     Require(ro.IsIntact(sizeof(std::size_t)));
     *exactSpace = 0u;
-    Require(sceAppContentTemporaryDataGetAvailableSpaceKb(exactMount, exactSpace) == 0);
-    Require(sceAppContentTemporaryDataUnmount(exactMount) == 0);
+    Require(sceAppContentTemporaryDataGetAvailableSpaceKb(&tempMount, exactSpace) == 0);
+    Require(sceAppContentTemporaryDataUnmount(&tempMount) == 0);
 
     char* unterminated = span.BytesFromEnd(4);
     std::memcpy(unterminated, "PPSA", 4);
