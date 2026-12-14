@@ -1422,7 +1422,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	}
 	m_renderer.GetBufferCache().SetStreamInPlace(operation.stream_in_place);
 #if defined(ANYPS5_KYTY)
-	const bool     submit_when_idle = operation.kind != GpuOperationKind::Callback;
+	const bool     submit_when_idle = m_pipeline != nullptr && operation.kind != GpuOperationKind::Callback;
 	const uint64_t work_ops_before  = submit_when_idle ? CommandRecorder::RecordedWorkOps() : 0;
 #endif
 	struct CommitWriteTicks {
@@ -1436,7 +1436,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 #if defined(ANYPS5_KYTY)
 			if (submit_when_idle) {
 				MaybeSubmitWhenIdle(renderer.GetCommandScheduler(),
-				                    CommandRecorder::RecordedWorkOps() - work_ops_before);
+				                    CommandRecorder::RecordedWorkOps() > work_ops_before ? 1u : 0u);
 			}
 #endif
 		}

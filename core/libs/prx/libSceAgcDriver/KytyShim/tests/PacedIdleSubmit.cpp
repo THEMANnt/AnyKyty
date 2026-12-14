@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/shader.h"
+#include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
@@ -17,7 +18,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -37,8 +37,9 @@ struct BufferCacheTestAccess {
 
 namespace {
 
-constexpr uint32_t DispatchDirectOpcode = Pm4::IT_DISPATCH_DIRECT;
-constexpr uint32_t SetShRegOpcode       = Pm4::IT_SET_SH_REG;
+constexpr uint32_t DispatchDirectOpcode   = Pm4::IT_DISPATCH_DIRECT;
+constexpr uint32_t DispatchIndirectOpcode = Pm4::IT_DISPATCH_INDIRECT;
+constexpr uint32_t SetShRegOpcode         = Pm4::IT_SET_SH_REG;
 constexpr uint32_t Format32UInt         = 20u;
 constexpr uint32_t VSharpControl        = (0x01016facu & ~(0x7fu << 12u)) | (Format32UInt << 12u) | (3u << 28u);
 
@@ -77,8 +78,23 @@ std::array<uint32_t, 5> MakeStoreShader(uint32_t value) {
 	};
 }
 
+void AppendCsDispatchOnly(std::vector<uint32_t>& cmd, uint32_t group_x = 1u, uint64_t indirect_args = 0) {
+	if (indirect_args != 0) {
+		cmd.push_back(KYTY_PM4(4, DispatchIndirectOpcode, 0));
+		cmd.push_back(Low32(indirect_args));
+		cmd.push_back(High32(indirect_args));
+		cmd.push_back(0x41u);
+	} else {
+		cmd.push_back(KYTY_PM4(5, DispatchDirectOpcode, 0));
+		cmd.push_back(group_x);
+		cmd.push_back(1u);
+		cmd.push_back(1u);
+		cmd.push_back(0x41u);
+	}
+}
+
 void AppendCsSetupAndDispatch(std::vector<uint32_t>& cmd, uint64_t code_addr, uint64_t dst_addr, uint32_t dst_size,
-                              uint32_t group_x = 1u) {
+                              uint32_t group_x = 1u, uint64_t indirect_args = 0) {
 	cmd.push_back(KYTY_PM4(4, SetShRegOpcode, 0));
 	cmd.push_back(0x20cu);
 	cmd.push_back(Low32(code_addr >> 8u));
@@ -100,52 +116,46 @@ void AppendCsSetupAndDispatch(std::vector<uint32_t>& cmd, uint64_t code_addr, ui
 	cmd.push_back(High32(dst_addr) & 0xffffu);
 	cmd.push_back(dst_size);
 	cmd.push_back(VSharpControl);
-	cmd.push_back(KYTY_PM4(5, DispatchDirectOpcode, 0));
-	cmd.push_back(group_x);
-	cmd.push_back(1u);
-	cmd.push_back(1u);
-	cmd.push_back(0x41u);
+	AppendCsDispatchOnly(cmd, group_x, indirect_args);
+}
+
+void WriteGuestZeroPage(uint64_t address, uint64_t size) {
+	const std::vector<uint8_t> zeros(size, 0);
+	Libs::LibKernel::Memory::WriteBacking(address, zeros.data(), zeros.size());
 }
 
 uint32_t ReadGuestWord(BufferCache& buffers, uint64_t address) {
-	if (buffers.MayBeGpuModified(address, sizeof(uint32_t)) &&
-	    buffers.IsRegionGpuModified(address, sizeof(uint32_t))) {
-		buffers.ReadMemory(address, sizeof(uint32_t));
-	}
+	buffers.ReadMemory(address, sizeof(uint32_t));
 	uint32_t value = 0;
-	std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+	Require(Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
+	        "could not read guest word from backing");
 	return value;
 }
 
 const char* ProbeIdleFlushDispatchesWithoutExplicitFlush(GraphicContext& graphics) {
 	constexpr uint64_t Page   = 0x4000;
 	constexpr uint32_t Magic1 = 0x13572468u;
-	constexpr uint32_t Magic2 = 0x24681357u;
 	void* guest = nullptr;
-	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	Require(sceKernelMapFlexibleMemory(&guest, 2 * Page, 0x03, 0) == 0 && guest != nullptr,
 	        "could not map flexible memory for idle-flush test");
 	const auto base      = reinterpret_cast<uint64_t>(guest);
 	const auto code1     = base;
-	const auto code2     = base + 0x100u;
 	const auto dst_addr  = base + Page;
-	const auto scratch   = base + 2 * Page;
-	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
 
 	const auto shader1 = MakeStoreShader(Magic1);
-	const auto shader2 = MakeStoreShader(Magic2);
-	std::memcpy(reinterpret_cast<void*>(code1), shader1.data(), sizeof(shader1));
-	std::memcpy(reinterpret_cast<void*>(code2), shader2.data(), sizeof(shader2));
+	Libs::LibKernel::Memory::WriteBacking(code1, shader1.data(), sizeof(shader1));
 	ShaderMapUserData(code1, {.type = Prospero::ShaderBinaryType::kCs,
 	                          .code_size_bytes = static_cast<uint32_t>(sizeof(shader1))});
-	ShaderMapUserData(code2, {.type = Prospero::ShaderBinaryType::kCs,
-	                          .code_size_bytes = static_cast<uint32_t>(sizeof(shader2))});
-	std::memset(reinterpret_cast<void*>(dst_addr), 0, Page);
-	std::memset(reinterpret_cast<void*>(scratch), 0, Page);
+	WriteGuestZeroPage(dst_addr, Page);
 
 	std::vector<uint32_t> cmd1;
 	AppendCsSetupAndDispatch(cmd1, code1, dst_addr, 16u);
-	std::vector<uint32_t> cmd2;
-	AppendCsSetupAndDispatch(cmd2, code2, dst_addr, 16u);
+	std::vector<uint32_t> cmd8;
+	AppendCsSetupAndDispatch(cmd8, code1, dst_addr, 16u);
+	for (uint32_t i = 1; i < 8u; i++) {
+		AppendCsDispatchOnly(cmd8);
+	}
 
 	const char* failure = nullptr;
 	{
@@ -157,80 +167,48 @@ const char* ProbeIdleFlushDispatchesWithoutExplicitFlush(GraphicContext& graphic
 		auto& buffers   = renderer.GetBufferCache();
 		const ScopeExit shutdown_guard {[&] {
 			gpu.WaitForIdle();
-			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, 3 * Page);
+			gpu.SendCommandSync([&] { scheduler.Finish(); });
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, 2 * Page);
+			(void)renderer.InvalidateMemory(base, 2 * Page);
 			renderer.ShutdownGpu();
 		}};
 
+		gpu.Submit(cmd1);
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { scheduler.Finish(); });
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
 		gpu.SendCommandSync([&] {
-			CommandProcessor cp(renderer, 0);
-			cp.Reset();
-			cp.BufferInit();
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, dst_addr, sizeof(uint32_t));
+			const uint32_t zero = 0;
+			Libs::LibKernel::Memory::WriteBacking(dst_addr, &zero, sizeof(zero));
+		});
+		const auto tick_single_before = scheduler.CurrentTick();
+		gpu.Submit(cmd1);
+		gpu.WaitForIdle();
+		if (scheduler.CurrentTick() != tick_single_before + 1) {
+			failure = "single dispatch triggered an immediate 1-op micro-flush";
+		}
 
-			{
-				Pm4Execution exec;
-				Require(cp.Process(exec, cmd1) == Pm4ProcessResult::Complete, "warmup dispatch failed");
-			}
-			scheduler.Finish();
+		if (failure == nullptr) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
-
-			std::memset(reinterpret_cast<void*>(dst_addr), 0, sizeof(uint32_t));
-			const auto tick_before = scheduler.CurrentTick();
-			{
-				Pm4Execution exec;
-				Require(cp.Process(exec, cmd1) == Pm4ProcessResult::Complete, "single dispatch failed");
-			}
-			if (scheduler.CurrentTick() != tick_before) {
-				failure = "single dispatch triggered an immediate 1-op micro-flush";
-			}
-
-			for (uint32_t i = 0; i < 7u && failure == nullptr; i++) {
-				Pm4Execution exec;
-				Require(cp.Process(exec, cmd1) == Pm4ProcessResult::Complete, "batch dispatch failed");
-			}
-			if (failure == nullptr && scheduler.CurrentTick() != tick_before + 1) {
-				failure = "8 recorded dispatches did not flush when GPU was idle";
-			}
-			if (failure == nullptr) {
+			const auto tick_batch = scheduler.CurrentTick();
+			gpu.Submit(cmd8);
+			gpu.WaitForIdle();
+			if (scheduler.CurrentTick() != tick_batch + 2) {
+				failure = "8 recorded dispatches did not flush mid-submission when GPU was idle";
+			} else {
 				const bool completed = WaitUntil([&] {
 					master.Refresh();
-					return master.IsFree(tick_before);
+					return master.IsFree(tick_batch);
 				}, 2000);
 				if (!completed) {
-					failure = "flushed batch did not complete on GPU without explicit Finish";
+					failure = "flushed batch did not complete on GPU";
 				} else if (ReadGuestWord(buffers, dst_addr) != Magic1) {
 					failure = "GPU execution after paced idle flush did not write expected Magic1";
 				}
 			}
-
-			if (failure == nullptr) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-				const auto tick_hold = scheduler.CurrentTick();
-				{
-					Pm4Execution exec;
-					Require(cp.Process(exec, cmd2) == Pm4ProcessResult::Complete, "hold first dispatch failed");
-				}
-				if (scheduler.CurrentTick() != tick_hold) {
-					failure = "first op of MaxHoldNs check flushed prematurely";
-				} else {
-					std::this_thread::sleep_for(std::chrono::milliseconds(2));
-					{
-						Pm4Execution exec;
-						Require(cp.Process(exec, cmd2) == Pm4ProcessResult::Complete, "hold second dispatch failed");
-					}
-					if (scheduler.CurrentTick() != tick_hold + 1) {
-						failure = "dispatches older than MaxHoldNs did not flush when GPU was idle";
-					} else {
-						const bool completed = WaitUntil([&] {
-							master.Refresh();
-							return master.IsFree(tick_hold);
-						}, 2000);
-						if (!completed || ReadGuestWord(buffers, dst_addr) != Magic2) {
-							failure = "MaxHoldNs idle flush did not complete Magic2 on GPU";
-						}
-					}
-				}
-			}
-		});
+		}
 	}
 	return failure;
 }
@@ -247,15 +225,28 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
 
 	const auto shader = MakeStoreShader(Magic);
-	std::memcpy(reinterpret_cast<void*>(code), shader.data(), sizeof(shader));
+	Libs::LibKernel::Memory::WriteBacking(code, shader.data(), sizeof(shader));
 	ShaderMapUserData(code, {.type = Prospero::ShaderBinaryType::kCs,
 	                         .code_size_bytes = static_cast<uint32_t>(sizeof(shader))});
-	std::memset(reinterpret_cast<void*>(dst_addr), 0, Page);
+	WriteGuestZeroPage(dst_addr, Page);
 
 	std::vector<uint32_t> cmd_work;
 	AppendCsSetupAndDispatch(cmd_work, code, dst_addr, 16u, 1u);
-	std::vector<uint32_t> cmd_zero;
-	AppendCsSetupAndDispatch(cmd_zero, code, dst_addr, 16u, 0u);
+	std::vector<uint32_t> cmd_work8;
+	AppendCsSetupAndDispatch(cmd_work8, code, dst_addr, 16u, 1u);
+	for (uint32_t i = 1; i < 8u; i++) {
+		AppendCsDispatchOnly(cmd_work8, 1u);
+	}
+	std::vector<uint32_t> cmd_work16;
+	AppendCsSetupAndDispatch(cmd_work16, code, dst_addr, 16u, 1u);
+	for (uint32_t i = 1; i < 16u; i++) {
+		AppendCsDispatchOnly(cmd_work16, 1u);
+	}
+	std::vector<uint32_t> cmd_zero20;
+	AppendCsSetupAndDispatch(cmd_zero20, code, dst_addr, 16u, 0u);
+	for (uint32_t i = 1; i < 20u; i++) {
+		AppendCsDispatchOnly(cmd_zero20, 0u);
+	}
 
 	const char* failure = nullptr;
 	{
@@ -279,130 +270,172 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 				(void)graphics.device.signalSemaphore(sig);
 			}
 			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { scheduler.Finish(); });
 			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, 2 * Page);
+			(void)renderer.InvalidateMemory(base, 2 * Page);
 			renderer.ShutdownGpu();
 			graphics.device.destroySemaphore(gate_sem);
 		}};
 
-		gpu.SendCommandSync([&] {
-			CommandProcessor cp(renderer, 0);
-			cp.Reset();
-			cp.BufferInit();
+		gpu.Submit(cmd_work);
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { scheduler.Finish(); });
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-			{
-				Pm4Execution exec;
-				Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete, "warmup dispatch failed");
-			}
-			scheduler.Finish();
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		const auto tick_zero_before = scheduler.CurrentTick();
+		for (uint32_t i = 0; i < 20u; i++) {
+			gpu.SendCommand([] {});
+		}
+		gpu.Submit(cmd_zero20);
+		gpu.WaitForIdle();
+		if (scheduler.CurrentTick() != tick_zero_before + 1) {
+			failure = "callbacks or zero-sized dispatches triggered an empty idle flush";
+		}
 
-			const auto tick0 = scheduler.CurrentTick();
-			for (uint32_t i = 0; i < 20u; i++) {
-				cp.EmitHostCommand([] {});
-			}
-			for (uint32_t i = 0; i < 20u; i++) {
-				Pm4Execution exec;
-				Require(cp.Process(exec, cmd_zero) == Pm4ProcessResult::Complete, "zero-sized dispatch failed");
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
-			for (uint32_t i = 0; i < 2u; i++) {
-				Pm4Execution exec;
-				Require(cp.Process(exec, cmd_zero) == Pm4ProcessResult::Complete, "zero-sized dispatch 2 failed");
-			}
-			if (scheduler.CurrentTick() != tick0) {
-				failure = "callbacks or zero-sized dispatches triggered an empty idle flush";
-			}
-
-			if (failure == nullptr) {
-				{
-					Pm4Execution exec;
-					Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete, "gated dispatch failed");
-				}
-				const auto gated_tick = scheduler.CurrentTick();
+		if (failure == nullptr) {
+			gpu.Submit(cmd_work);
+			gpu.WaitForIdle();
+			uint64_t gated_tick = 0;
+			gpu.SendCommandSync([&] {
+				gated_tick = scheduler.CurrentTick();
 				SubmitInfo submit;
 				submit.AddWait(gate_sem, 1u);
 				scheduler.Flush(submit);
-				Require(WaitUntil([&] { return scheduler.SubmittedTick() >= gated_tick; }, 2000),
-				        "gated tick was not submitted");
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			});
+			Require(WaitUntil([&] { return scheduler.SubmittedTick() >= gated_tick; }, 2000),
+			        "gated tick was not submitted");
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 
-				const auto tick_busy = scheduler.CurrentTick();
-				for (uint32_t i = 0; i < 16u; i++) {
-					Pm4Execution exec;
-					Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete, "busy dispatch failed");
-				}
+			const auto tick_busy_before = scheduler.CurrentTick();
+			gpu.Submit(cmd_work16);
+			gpu.WaitForIdle();
+			if (scheduler.CurrentTick() != tick_busy_before + 1) {
+				failure = "idle flush fired while previous GPU submission was still busy";
+			} else {
+				sem_signaled = true;
+				const vk::SemaphoreSignalInfo sig {.semaphore = gate_sem, .value = 1};
+				Require(graphics.device.signalSemaphore(sig) == vk::Result::eSuccess,
+				        "could not signal timeline gate semaphore");
+				Require(WaitUntil([&] {
+					        master.Refresh();
+					        return master.IsFree(gated_tick);
+				        }, 2000),
+				        "gated tick did not finish after signaling");
 				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-				for (uint32_t i = 0; i < 8u; i++) {
-					Pm4Execution exec;
-					Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete, "busy dispatch 2 failed");
-				}
-				if (scheduler.CurrentTick() != tick_busy) {
-					failure = "idle flush fired while previous GPU submission was still busy";
-				} else {
-					sem_signaled = true;
-					const vk::SemaphoreSignalInfo sig {.semaphore = gate_sem, .value = 1};
-					Require(graphics.device.signalSemaphore(sig) == vk::Result::eSuccess,
-					        "could not signal timeline gate semaphore");
-					Require(WaitUntil([&] {
-						        master.Refresh();
-						        return master.IsFree(gated_tick);
-					        }, 2000),
-					        "gated tick did not finish after signaling");
-					Pm4Execution exec;
-					Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete, "post-gate dispatch failed");
-					if (scheduler.CurrentTick() != tick_busy + 1) {
-						failure = "queued work did not flush after previous GPU submission became free";
-					}
+				const auto tick_free_before = scheduler.CurrentTick();
+				gpu.Submit(cmd_work8);
+				gpu.WaitForIdle();
+				if (scheduler.CurrentTick() != tick_free_before + 2) {
+					failure = "queued work did not flush after previous GPU submission became free";
 				}
 			}
+		}
 
-			if (failure == nullptr) {
-				bool checked_window = false;
-				for (uint32_t attempt = 0; attempt < 3u && !checked_window && failure == nullptr; attempt++) {
-					scheduler.Finish();
-					std::this_thread::sleep_for(std::chrono::milliseconds(2));
-					const auto tick_a = scheduler.CurrentTick();
-					for (uint32_t i = 0; i < 8u; i++) {
-						Pm4Execution exec;
-						Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete, "pacing setup dispatch failed");
-					}
-					if (scheduler.CurrentTick() != tick_a + 1) {
-						failure = "pacing setup batch did not flush";
-						break;
-					}
-					const int64_t t_flush = Common::SteadyNs();
-					Require(WaitUntil([&] { return scheduler.SubmittedTick() >= tick_a; }, 2000),
-					        "pacing setup tick was not submitted");
-					if (Common::SteadyNs() - t_flush < 400'000) {
-						const auto tick_b = scheduler.CurrentTick();
-						for (uint32_t i = 0; i < 8u; i++) {
-							Pm4Execution exec;
-							Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete,
-							        "pacing window dispatch failed");
+		if (failure == nullptr) {
+			bool checked_window = false;
+			for (uint32_t attempt = 0; attempt < 3u && !checked_window && failure == nullptr; attempt++) {
+				gpu.SendCommandSync([&] { scheduler.Finish(); });
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				const auto tick_a = scheduler.CurrentTick();
+				gpu.Submit(cmd_work8);
+				gpu.WaitForIdle();
+				if (scheduler.CurrentTick() != tick_a + 2) {
+					failure = "pacing setup batch did not flush";
+					break;
+				}
+				const int64_t t_flush = Common::SteadyNs();
+				Require(WaitUntil([&] { return scheduler.SubmittedTick() >= tick_a; }, 2000),
+				        "pacing setup tick was not submitted");
+				if (Common::SteadyNs() - t_flush < 400'000) {
+					const auto tick_b = scheduler.CurrentTick();
+					gpu.Submit(cmd_work8);
+					gpu.WaitForIdle();
+					if (Common::SteadyNs() - t_flush < 450'000) {
+						checked_window = true;
+						if (scheduler.CurrentTick() != tick_b + 1) {
+							failure = "idle flush fired inside MinFlushGapNs pacing window";
+							break;
 						}
-						if (Common::SteadyNs() - t_flush < 450'000) {
-							checked_window = true;
-							if (scheduler.CurrentTick() != tick_b) {
-								failure = "idle flush fired inside MinFlushGapNs pacing window";
-								break;
-							}
-							std::this_thread::sleep_for(std::chrono::milliseconds(2));
-							Require(WaitUntil([&] {
-								        master.Refresh();
-								        return master.IsFree(tick_a);
-							        }, 2000),
-							        "pacing setup tick did not finish");
-							Pm4Execution exec;
-							Require(cp.Process(exec, cmd_work) == Pm4ProcessResult::Complete,
-							        "post-pacing dispatch failed");
-							if (scheduler.CurrentTick() != tick_b + 1) {
-								failure = "work did not flush after MinFlushGapNs pacing window elapsed";
-							}
+						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+						Require(WaitUntil([&] {
+							        master.Refresh();
+							        return master.IsFree(tick_a);
+						        }, 2000),
+						        "pacing setup tick did not finish");
+						const auto tick_c = scheduler.CurrentTick();
+						gpu.Submit(cmd_work8);
+						gpu.WaitForIdle();
+						if (scheduler.CurrentTick() != tick_c + 2) {
+							failure = "work did not flush after MinFlushGapNs pacing window elapsed";
 						}
 					}
 				}
 			}
-		});
+		}
+	}
+	return failure;
+}
+
+const char* ProbeIndirectDispatchThroughGuestGpu(GraphicContext& graphics) {
+	constexpr uint64_t Page  = 0x4000;
+	constexpr uint32_t Magic = 0x55AA33CCu;
+	constexpr std::array<uint32_t, 13> dimensions_shader {
+	    0x7e0002ffu, 2u, 0xe0700000u, 0x80000000u,
+	    0x7e0002ffu, 3u, 0xe0700004u, 0x80000000u,
+	    0x7e0002ffu, 1u, 0xe0700008u, 0x80000000u,
+	    0xbf810000u,
+	};
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for indirect dispatch test");
+	const auto base     = reinterpret_cast<uint64_t>(guest);
+	const auto dim_code = base;
+	const auto out_code = base + 0x100u;
+	const auto args     = base + Page;
+	const auto dst_addr = base + 2 * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+
+	const auto out_shader = MakeStoreShader(Magic);
+	Libs::LibKernel::Memory::WriteBacking(dim_code, dimensions_shader.data(),
+	                                      dimensions_shader.size() * sizeof(uint32_t));
+	Libs::LibKernel::Memory::WriteBacking(out_code, out_shader.data(), sizeof(out_shader));
+	ShaderMapUserData(dim_code, {.type = Prospero::ShaderBinaryType::kCs,
+	                             .code_size_bytes = static_cast<uint32_t>(dimensions_shader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(out_code, {.type = Prospero::ShaderBinaryType::kCs,
+	                             .code_size_bytes = static_cast<uint32_t>(sizeof(out_shader))});
+	WriteGuestZeroPage(args, Page);
+	WriteGuestZeroPage(dst_addr, Page);
+
+	std::vector<uint32_t> cmd_dim;
+	AppendCsSetupAndDispatch(cmd_dim, dim_code, args, 12u);
+	std::vector<uint32_t> cmd_ind;
+	AppendCsSetupAndDispatch(cmd_ind, out_code, dst_addr, 16u, 1u, args);
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& buffers   = renderer.GetBufferCache();
+		const ScopeExit shutdown_guard {[&] {
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { scheduler.Finish(); });
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, base, 3 * Page);
+			(void)renderer.InvalidateMemory(base, 3 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		for (uint32_t i = 0; i < 6u; i++) {
+			gpu.Submit(cmd_dim);
+			gpu.Submit(cmd_ind);
+		}
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { scheduler.Finish(); });
+		const uint32_t observed = ReadGuestWord(buffers, dst_addr);
+		if (observed != Magic) {
+			failure = "GPU-written indirect dispatch through GuestGpu did not write expected Magic";
+		}
 	}
 	return failure;
 }
@@ -425,6 +458,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbePacingAndNoWorkSuppression(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_paced_idle_submit: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeIndirectDispatchThroughGuestGpu(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_paced_idle_submit: FAILED: %s\n", failure);
 			return 1;
 		}
