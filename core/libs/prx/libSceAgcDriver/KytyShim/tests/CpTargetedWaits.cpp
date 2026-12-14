@@ -320,6 +320,14 @@ const char* ProbeKnownReleaseMemNoFalseSuspend(GraphicContext& graphics) {
 		gpu.WaitForIdle();
 
 		if (failure == nullptr) {
+			std::vector<uint32_t> warmup;
+			AppendCsSetupAndDispatch(warmup, code_addr, other_buf, static_cast<uint32_t>(Page));
+			gpu.SubmitCompute(0x20u, warmup);
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { renderer.GetCommandScheduler().Finish(); });
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), other_buf, Page);
+			WriteBackingWord(other_buf, 0u);
+
 			gpu.SendCommand([&] {
 				auto& scheduler = renderer.GetCommandScheduler();
 				scheduler.Current();
