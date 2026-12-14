@@ -145,6 +145,18 @@ struct GraphicContext {
 		return bool(memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
 	}
 
+	[[nodiscard]] uint64_t DriverPipelineBytes() const noexcept {
+		if (driver_pipeline_bytes_override != 0) {
+			return driver_pipeline_bytes_override;
+		}
+		if (driver_memory_report == nullptr) {
+			return 0;
+		}
+		return driver_memory_report->Bytes(DriverMemoryReport::Pipeline).value_or(0);
+	}
+
+	uint64_t driver_pipeline_bytes_override = 0;
+
 	[[nodiscard]] bool ImageCountsAgainstLocalBudget(const VulkanImage& image) const;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
@@ -250,6 +262,7 @@ struct GraphicContext {
 
 private:
 	friend struct VramBudgetTestAccess;
+	friend struct PipelineCacheTestAccess;
 	LocalMemoryBudget m_local_memory_budget;
 	std::atomic<bool>     m_memory_override_enabled {false};
 	std::atomic<uint64_t> m_memory_budget_override {0};
