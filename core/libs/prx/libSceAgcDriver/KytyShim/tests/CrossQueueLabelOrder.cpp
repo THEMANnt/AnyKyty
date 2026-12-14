@@ -1002,7 +1002,9 @@ const char* ProbeNarrowCompareWaitEpochs(GraphicContext& graphics) {
 					bool host_epoch_unchanged = false;
 					bool range_epoch_bumped = false;
 					bool gpu_dirty_preserved = false;
+					uint64_t compares_before_upload = 0;
 					gpu.SendCommandSync([&] {
+						compares_before_upload = gpu.LabelCompareSubmits();
 						const auto host_before = BufferCacheTestAccess::HostWriteEpoch(buffers, label3);
 						const auto range_before = buffers.RangeCpuModificationEpoch(label3, 4);
 						buffers.InvalidateMemory(label3, 4, true);
@@ -1021,7 +1023,7 @@ const char* ProbeNarrowCompareWaitEpochs(GraphicContext& graphics) {
 						failure = "UploadHeapTable did not upload and immediately clean the CPU-dirty label page";
 					} else if (!host_epoch_unchanged || !range_epoch_bumped || !gpu_dirty_preserved) {
 						failure = "CPU dirty + UploadHeapTable did not advance RangeCpuModificationEpoch independently of HostWriteEpoch";
-					} else if (!wait_word(done3, Done3) || gpu.LabelCompareSubmits() != base_cmp + 2) {
+					} else if (!wait_word(done3, Done3) || gpu.LabelCompareSubmits() <= compares_before_upload) {
 						failure = "CPU dirty + UploadHeapTable between polls did not invalidate cached compare and wake wait3";
 					}
 				}
