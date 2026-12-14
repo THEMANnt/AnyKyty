@@ -63,7 +63,6 @@ int APS5_VABI cairo_scaled_font_glyph_extents();
 int APS5_VABI cairo_set_font_face();
 int APS5_VABI cairo_scaled_font_create();
 int APS5_VABI cairo_pattern_create_radial();
-int APS5_VABI cairo_device_destroy();
 int APS5_VABI cairo_pattern_add_color_stop_rgba();
 
 void APS5_VABI cairo_glyph_free(cairo_glyph_t* glyphs);

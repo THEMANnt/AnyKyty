@@ -106,9 +106,6 @@ int APS5_VABI cairo_pattern_create_radial() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI cairo_device_destroy() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI cairo_pattern_add_color_stop_rgba() {
     NotImplemented_nid_no_patch(__func__);
