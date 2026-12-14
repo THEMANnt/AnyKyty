@@ -289,6 +289,19 @@ bool RoutedRoundTrip(const GraphicContext& graphics, const GuestMirror& mirror, 
 	});
 }
 
+void CheckTexelView(const GraphicContext& graphics, const GuestMirror& mirror, uint64_t address,
+                    vk::Buffer expected, uint64_t expected_offset) {
+	const auto storage = mirror.StorageForView(address, sizeof(uint32_t));
+	Require(storage.buffer == expected && storage.offset == expected_offset && storage.bytes == sizeof(uint32_t),
+	        "a typed view selects the expected buffer and local offset");
+	const vk::BufferViewCreateInfo info {.buffer = storage.buffer, .format = vk::Format::eR32Uint,
+	                                     .offset = storage.offset, .range = storage.bytes};
+	vk::BufferView view;
+	Require(graphics.device.createBufferView(&info, nullptr, &view) == vk::Result::eSuccess,
+	        "Vulkan accepts a typed view at the selected local offset");
+	graphics.device.destroyBufferView(view);
+}
+
 void CheckThreeStorageBuffers(GraphicContext& graphics) {
 	constexpr auto bank = GuestMirror::WindowSize;
 	const std::array sizes {3 * bank};
@@ -333,7 +346,7 @@ VkResult VKAPI_CALL RefuseOneBank(VkDevice device, const VkBufferCreateInfo* inf
 	return g_create_buffer(device, info, allocator, buffer);
 }
 
-int SplitBuffers() {
+int SplitBuffers(bool request_base) {
 	Device      gpu;
 	std::string why;
 	if (!Open(gpu, true, why, true)) {
@@ -373,6 +386,11 @@ int SplitBuffers() {
 	const std::array sizes {capacity};
 	GuestMirror mirror(graphics, sizes, 0, capacity, chunk);
 	Require(mirror.Size() == capacity, "the mirror allocates both compliant sparse buffers");
+	if (request_base) {
+		static_cast<void>(mirror.DeviceAddress());
+		std::fprintf(stderr, "%s: FAILED: a split mirror returned a single device address\n", Name);
+		return 1;
+	}
 	Require(mirror.MapWindows(0, reservation, true), "a window reservation can span two buffers");
 	Require(mirror.Offset(chunk - 1) == chunk - 1 && mirror.Offset(chunk) == chunk &&
 	            mirror.Offset(reservation - 1) == reservation - 1,
@@ -391,6 +409,12 @@ int SplitBuffers() {
 	Require(mirror.ContiguousSize(tail, 2 * block) == block &&
 	            mirror.ContiguousSize(chunk, block) == block,
 	        "a contiguous buffer range ends at the storage boundary");
+	Require(!mirror.StorageForView(tail, 2 * block).buffer, "a view cannot cross the storage boundary");
+	Require(!mirror.StorageForView(chunk, 0).buffer, "a view cannot be empty");
+	Require(!mirror.StorageForView(capacity, sizeof(uint32_t)).buffer, "a view cannot start beyond the mirror");
+	CheckTexelView(graphics, mirror, tail, left.buffer, tail);
+	CheckTexelView(graphics, mirror, chunk, right.buffer, 0);
+	CheckTexelView(graphics, mirror, end, last.buffer, end - chunk);
 	const vk::BufferDeviceAddressInfo from_left {.buffer = left.buffer};
 	const vk::BufferDeviceAddressInfo from_right {.buffer = right.buffer};
 	Require(left.address == graphics.device.getBufferAddress(&from_left) + tail &&
@@ -748,7 +772,8 @@ int Teardown() {
 }
 
 int main(int argc, char** argv) {
-	if (argc > 1 && std::strcmp(argv[1], "split-buffers") == 0) return SplitBuffers();
+	if (argc > 1 && std::strcmp(argv[1], "split-buffers") == 0) return SplitBuffers(false);
+	if (argc > 1 && std::strcmp(argv[1], "split-base-address") == 0) return SplitBuffers(true);
 	if (argc > 1 && std::strcmp(argv[1], "teardown") == 0) {
 		const int result = Teardown();
 		if (g_failures != 0) {

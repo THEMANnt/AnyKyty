@@ -1330,6 +1330,9 @@ set_tests_properties(kyty_shim_mirror_shadow PROPERTIES TIMEOUT 60 SKIP_RETURN_C
 add_test(NAME kyty_shim_mirror_shadow_split_buffers COMMAND kyty_shim_mirror_shadow_tests split-buffers)
 set_tests_properties(kyty_shim_mirror_shadow_split_buffers PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_mirror_shadow_split_base_address COMMAND kyty_shim_mirror_shadow_tests split-base-address)
+set_tests_properties(kyty_shim_mirror_shadow_split_base_address PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "a split mirror needs a storage offset" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_mirror_shadow_default_sizes COMMAND kyty_shim_mirror_shadow_tests default-sizes)
 set_tests_properties(kyty_shim_mirror_shadow_default_sizes PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -2271,7 +2274,9 @@ configure_host_test_executable(kyty_shim_cross_queue_order_tests)
 add_dependencies(kyty_shim_cross_queue_order_tests agc_frame_replay)
 foreach(scenario compute_waits_graphics_data graphics_waits_compute_data dma_wait generated_command_buffer
         compute_waits_graphics_clock graphics_waits_compute_clock recycled_label early_label
-        shader_counter_wait cond_exec_label label_descriptor_writes label_clock_write label_dma_write)
+        shader_counter_wait cond_exec_label label_descriptor_writes label_clock_write label_dma_write
+        rewind_written_tail rewind_gpu_written_tail rewind_written_indirect_body rewind_later_written_indirect_body rewind_post_wait_dispatch
+        rewind_patched_next_submission label_patched_next_submission)
     add_test(NAME kyty_shim_cross_queue_${scenario}
             COMMAND kyty_shim_cross_queue_order_tests $<TARGET_FILE:agc_frame_replay> ${scenario})
     set_tests_properties(kyty_shim_cross_queue_${scenario} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
@@ -2296,7 +2301,11 @@ if(WIN32)
             kyty_shim_cross_queue_early_label kyty_shim_cross_queue_recycled_label_serial
             kyty_shim_cross_queue_shader_counter_wait kyty_shim_cross_queue_cond_exec_label
             kyty_shim_cross_queue_label_descriptor_writes kyty_shim_cross_queue_label_clock_write
-            kyty_shim_cross_queue_label_dma_write
+            kyty_shim_cross_queue_label_dma_write kyty_shim_cross_queue_rewind_written_tail
+            kyty_shim_cross_queue_rewind_gpu_written_tail kyty_shim_cross_queue_rewind_written_indirect_body
+            kyty_shim_cross_queue_rewind_later_written_indirect_body
+            kyty_shim_cross_queue_rewind_post_wait_dispatch kyty_shim_cross_queue_rewind_patched_next_submission
+            kyty_shim_cross_queue_label_patched_next_submission
             APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
         set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation kyty_shim_warmup_release
