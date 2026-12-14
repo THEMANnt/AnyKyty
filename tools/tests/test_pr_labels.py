@@ -21,7 +21,7 @@ SUMMARY = {
     "top_phases_ms_per_frame": {"Driver.Packet": 12.0, "Driver.Present": 2.0},
     "trace_dropped": False, "trace": "aps5-trace-abc123-7.json.gz",
 }
-TEMPLATE = ("- [ ] Unblocks: <!-- title ID and Game bring-up discussion, e.g. PPSA01325 #3232, or none -->\n"
+TEMPLATE = ("- [ ] Unblocks: <!-- title ID and Game bring-up discussion, e.g. TEST99004 #3232, or none -->\n"
             "- [ ] Depends on: none\n")
 
 
@@ -67,6 +67,18 @@ class LabelPlanJsonTests(unittest.TestCase):
         self.assertEqual(data["plans"][0]["error"], "read failed")
         self.assertEqual(run.call_count, 2)
 
+    def test_nonpositive_pr_numbers_are_rejected_without_lookup(self):
+        for number in ("0", "-2"):
+            with self.subTest(number=number):
+                errors = io.StringIO()
+                with patch.object(pr_labels, "repository") as repo, patch.object(pr_labels, "gh") as gh, \
+                        contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    pr_labels.main(["--pr", number, "--dry-run"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--pr must be positive", errors.getvalue())
+                repo.assert_not_called()
+                gh.assert_not_called()
+
     def test_json_requires_dry_run_before_any_access(self):
         with patch.object(pr_labels, "gh", side_effect=AssertionError("unexpected access")), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             pr_labels.main(["--pr", "42", "--json"])
@@ -91,8 +103,27 @@ class LabelPlanJsonTests(unittest.TestCase):
         self.assertEqual(row["comment_marker"], pr_labels.MARKER)
         self.assertEqual(len(calls), 2)
 
+    def test_unblocks_plan_only_reads_standalone_fields(self):
+        bodies = (
+            ("This describes Unblocks: TEST99004 #3232", []),
+            ("NotAnUnblocks: TEST99004 #3232", []),
+            ("> Unblocks: TEST99004 #3232", []),
+            ("    Unblocks: TEST99004 #3232", []),
+            ("Details\r\nUnblocks: TEST99004 #3232", [pr_labels.UNBLOCKS_LABEL]),
+            ("- Unblocks: TEST99004 #3232", [pr_labels.UNBLOCKS_LABEL]),
+        )
+        for body, add in bodies:
+            with self.subTest(body=body):
+                output = io.StringIO()
+                with patch.object(pr_labels, "repository", return_value="test/repo"), \
+                        patch.object(pr_labels, "gh", return_value=json.dumps(pr(body=body))) as api, \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(pr_labels.main(["--pr", "7", "--dry-run", "--json"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["plans"][0]["add"], add)
+                api.assert_called_once_with("api", "repos/test/repo/pulls/7")
+
     def test_plan_rows_match_the_text_plan(self):
-        body = "Unblocks: PPSA01325"
+        body = "Unblocks: TEST99004"
         records = [
             {"number": 11, "title": "fix(core): x", "body": "", "labels": [{"name": n} for n in ("perf numbers missing", "unblocks title", "perf", "bug")], "state": "open"},
             {"number": 12, "title": "perf(core): x", "body": body, "labels": [], "state": "open"},
@@ -156,17 +187,17 @@ class TitleIdTests(unittest.TestCase):
     def test_forms(self):
         cases = [
             (TEMPLATE, set()),
-            ("- [x] Unblocks: PPSA01325 #3232\n", {"PPSA01325"}),
-            ("- [ ] Unblocks: **PPSA01325 #3232, CUSA12345 #1**", {"PPSA01325", "CUSA12345"}),
-            ("- [ ] Unblocks: none\nSeen on PPSA01325.\n", set()),
-            ("- [x] Unblocks: none by itself; foundation for PPSA27836 in #6570\n", set()),
-            ("- [x] Unblocks: None (PPSA03912 #5146 is already in game; this is a speedup)\n", set()),
-            ("- [x] Unblocks: PPSA01325 #3232 (none of the others)\n", {"PPSA01325"}),
-            ("- [ ] Unblocks:\n  - PPSA01325 #3232\n  - PPSA00001\n- [ ] Depends on: none\n", {"PPSA01325", "PPSA00001"}),
-            ("- [ ] Unblocks:\n- [ ] Depends on: PPSA01325\n", set()),
-            ("- [ ] Unblocks: <!-- PPSA01325 -->\n", set()),
-            ("- [x] Unblocks: PPSA01325_00 #3232\n", {"PPSA01325"}),
-            ("- [x] Unblocks: PPSA013250, XPPSA01325\n", set()),
+            ("- [x] Unblocks: TEST99004 #3232\n", {"TEST99004"}),
+            ("- [ ] Unblocks: **TEST99004 #3232, TEST99001 #1**", {"TEST99004", "TEST99001"}),
+            ("- [ ] Unblocks: none\nSeen on TEST99004.\n", set()),
+            ("- [x] Unblocks: none by itself; foundation for TEST99007 in #6570\n", set()),
+            ("- [x] Unblocks: None (TEST99005 #5146 is already in game; this is a speedup)\n", set()),
+            ("- [x] Unblocks: TEST99004 #3232 (none of the others)\n", {"TEST99004"}),
+            ("- [ ] Unblocks:\n  - TEST99004 #3232\n  - TEST99002\n- [ ] Depends on: none\n", {"TEST99004", "TEST99002"}),
+            ("- [ ] Unblocks:\n- [ ] Depends on: TEST99004\n", set()),
+            ("- [ ] Unblocks: <!-- TEST99004 -->\n", set()),
+            ("- [x] Unblocks: TEST99004_00 #3232\n", {"TEST99004"}),
+            ("- [x] Unblocks: TEST990040, XTEST99004\n", set()),
             ("", set()),
         ]
         for body, expected in cases:
@@ -174,36 +205,36 @@ class TitleIdTests(unittest.TestCase):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
     def test_checklist_unblocks_wins_over_an_earlier_prose_line(self):
-        body = "### Tested\nUnblocks: none in this change.\n### Checklist\n- [x] Unblocks: PPSA01325 #3232\n"
-        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+        body = "### Tested\nUnblocks: none in this change.\n### Checklist\n- [x] Unblocks: TEST99004 #3232\n"
+        self.assertEqual(pr_labels.title_ids(body), {"TEST99004"})
 
     def test_examples_in_fenced_blocks_cannot_add_or_hide_unblocks(self):
         cases = [
-            ("```markdown\n- [x] Unblocks: PPSA01325 #3232\n```\n- [x] Unblocks: none\n", set()),
-            ("~~~text\n- [x] Unblocks: none\n~~~\n- [x] Unblocks: PPSA01325 #3232\n", {"PPSA01325"}),
-            ("  ````text\r\n```\r\nUnblocks: PPSA00001\r\n~~~~\r\n  `````\r\nUnblocks: PPSA01325",
-             {"PPSA01325"}),
-            ("~~~text\n~~~ not a closer\nUnblocks: PPSA00001\n~~~  \t\nUnblocks: PPSA01325", {"PPSA01325"}),
-            ("~~~text\nUnblocks: PPSA01325 #3232", set()),
-            ("- [x] Unblocks: none\n```text\nUnblocks: PPSA01325\n```\n", set()),
+            ("```markdown\n- [x] Unblocks: TEST99004 #3232\n```\n- [x] Unblocks: none\n", set()),
+            ("~~~text\n- [x] Unblocks: none\n~~~\n- [x] Unblocks: TEST99004 #3232\n", {"TEST99004"}),
+            ("  ````text\r\n```\r\nUnblocks: TEST99002\r\n~~~~\r\n  `````\r\nUnblocks: TEST99004",
+             {"TEST99004"}),
+            ("~~~text\n~~~ not a closer\nUnblocks: TEST99002\n~~~  \t\nUnblocks: TEST99004", {"TEST99004"}),
+            ("~~~text\nUnblocks: TEST99004 #3232", set()),
+            ("- [x] Unblocks: none\n```text\nUnblocks: TEST99004\n```\n", set()),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
     def test_fenced_example_does_not_join_checklist_bullets_across_it(self):
-        body = "- [x] Unblocks: PPSA01325\n```\n- PPSA00001\n```\n- PPSA00002\n"
-        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+        body = "- [x] Unblocks: TEST99004\n```\n- TEST99002\n```\n- TEST99003\n"
+        self.assertEqual(pr_labels.title_ids(body), {"TEST99004"})
 
     def test_commented_and_escaped_fences_do_not_hide_prose(self):
-        body = "<!--\n```markdown\n-->\n\\```markdown\nUnblocks: PPSA01325"
-        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+        body = "<!--\n```markdown\n-->\n\\```markdown\nUnblocks: TEST99004"
+        self.assertEqual(pr_labels.title_ids(body), {"TEST99004"})
 
     def test_checklist_continuation_bullets_are_read(self):
         cases = [
-            ("- [x] Unblocks: titles below\n  - PPSA01325 #3232\n- [x] Depends on: none\n", {"PPSA01325"}),
-            ("- [x] Unblocks: PPSA01325 #3232\n  - PPSA04609 #4000\n- [x] GPUs tested: n/a\n", {"PPSA01325", "PPSA04609"}),
-            ("Unblocks: none in this change.\n### Checklist\n- [x] Unblocks:\n  - PPSA01325 #3232\n", {"PPSA01325"}),
+            ("- [x] Unblocks: titles below\n  - TEST99004 #3232\n- [x] Depends on: none\n", {"TEST99004"}),
+            ("- [x] Unblocks: TEST99004 #3232\n  - TEST99006 #4000\n- [x] GPUs tested: n/a\n", {"TEST99004", "TEST99006"}),
+            ("Unblocks: none in this change.\n### Checklist\n- [x] Unblocks:\n  - TEST99004 #3232\n", {"TEST99004"}),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
@@ -230,7 +261,7 @@ class NumbersTests(unittest.TestCase):
             ("os", "other OS"),
             ("resolution", "2560x1440"),
             ("cpu", "other CPU"),
-            ("title_id", "PPSA00001"),
+            ("title_id", "TEST99002"),
             ("window", {"spec": "frames 601:4", "first_present": 601, "ms": 80.0}),
             ("env", {"APS5_TRACE_FRAMES": "601:4"}),
         )
@@ -246,13 +277,30 @@ class NumbersTests(unittest.TestCase):
     def test_matching_context_from_distinct_commits_still_counts(self):
         first = json.loads(summary("a"))
         second = json.loads(summary("b"))
-        first["title_id"] = second["title_id"] = "PPSA00001"
+        first["title_id"] = second["title_id"] = "TEST99002"
         first["cpu"] = second["cpu"] = "CPU"
         body = json.dumps(first) + "\n" + json.dumps(second)
         self.assertTrue(pr_labels.has_numbers(body))
         self.assertEqual(pr_labels.labels_for(pr("perf(agc): compare", body,
                                                   ["perf", "perf numbers missing"])),
                          (set(), {"perf numbers missing"}))
+
+    def test_periodic_summary_rows_of_two_runs_count(self):
+        env = {"APS5_DUMP_FRAMES": "20", "APS5_DUMP_FRAMES_EVERY": "100", "APS5_TRACE_SUMMARY_EVERY": "10"}
+        first = json.loads(summary("9ca3cec82242"))
+        first.update(env=env, window={"spec": "summary_every 10", "first_present": 2932, "ms": 10006.512}, presents=172,
+                     frame_ms={"p50": 58.35, "p90": 60.27, "p99": 61.917, "max": 62.587}, gpu_busy_ms_per_present=46.55)
+        second = json.loads(summary("cc25449add3d"))
+        second.update(env=env, window={"spec": "summary_every 10", "first_present": 2992, "ms": 10019.394}, presents=176,
+                      frame_ms={"p50": 56.966, "p90": 58.68, "p99": 61.146, "max": 61.276}, gpu_busy_ms_per_present=45.613)
+        for record in (first, second):
+            record["trace"] = ""
+        body = json.dumps(first) + "\n" + json.dumps(second)
+        self.assertTrue(pr_labels.has_numbers(body))
+        self.assertEqual(pr_labels.labels_for(pr("perf(agc): compare", body, ["perf", "perf numbers missing"])),
+                         (set(), {"perf numbers missing"}))
+        second["window"]["spec"] = "summary_every 30"
+        self.assertFalse(pr_labels.has_numbers(json.dumps(first) + "\n" + json.dumps(second)))
 
     def test_counts(self):
         cases = [
@@ -313,7 +361,7 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(pr_labels.labels_for(pr("perf: x", TEMPLATE)), ({"perf", "perf numbers missing"}, set()))
         both = TEMPLATE + summary("a") + "\n" + summary("b")
         self.assertEqual(pr_labels.labels_for(pr("perf: x", both, ["perf", "perf numbers missing"])), (set(), {"perf numbers missing"}))
-        self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: PPSA01325", ["perf", "other"])), ({"unblocks title"}, {"perf"}))
+        self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: TEST99004", ["perf", "other"])), ({"unblocks title"}, {"perf"}))
         self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: none", ["unblocks title", "other"])), (set(), {"unblocks title"}))
 
 
@@ -494,7 +542,9 @@ class MainTests(unittest.TestCase):
         for message in ("stream error: stream ID 1; CANCEL; received from peer", "unexpected EOF",
                         "connectex: A connection attempt failed because the connected party "
                         "did not properly respond after a period of time",
-                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout'):
+                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout',
+                        'wsarecv: An existing connection was forcibly closed by the remote host.',
+                        'wsarecv: An established connection was aborted by the software in your host machine.'):
             with self.subTest(message=message):
                 failed = subprocess.CompletedProcess([], 1, stdout="", stderr=message)
                 success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")
