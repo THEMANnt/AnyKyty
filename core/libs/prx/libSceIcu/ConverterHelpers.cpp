@@ -22,12 +22,12 @@ std::unordered_set<UConverter*> CheckedOutDefaultConverters;
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
@@ -35,7 +35,7 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     const GuestArena::HostWrite guard(destination, bytes);
     const bool ok = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
     errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 class GuestNameReader {
@@ -159,17 +159,19 @@ void APS5_VABI u_flushDefaultConverter_nid_postfix() {
 }
 
 UConverter* APS5_VABI u_getDefaultConverter_nid_postfix(std::int32_t* errorCode) {
-    if (!errorCode) APS5_INVALID_ARG_EX;
     std::int32_t incoming = 0;
-    CopyIn(&incoming, errorCode, sizeof(incoming), __func__);
+    const int savedErrno = errno;
+    const bool readable = errorCode && GuestCopyIn_nid_no_patch(&incoming, errorCode, sizeof(incoming));
+    errno = savedErrno;
     const std::int32_t entered = incoming < U_ERROR_WARNING_START ? 0 : incoming;
-    auto status = static_cast<UErrorCode>(entered);
+    auto status = readable ? static_cast<UErrorCode>(entered) : U_ILLEGAL_ARGUMENT_ERROR;
 
     const std::lock_guard lock(DefaultConverterMutex);
     std::unique_ptr<UConverter, decltype(&u_releaseDefaultConverter)> converter(
         u_getDefaultConverter(&status), u_releaseDefaultConverter);
+    if (!readable && !converter) GuestFault_nid_no_patch(__func__);
     const auto outgoing = static_cast<std::int32_t>(status);
-    if (outgoing != entered) CopyOut(errorCode, &outgoing, sizeof(outgoing), __func__);
+    if (readable && outgoing != entered) CopyOut(errorCode, &outgoing, sizeof(outgoing), __func__);
     if (converter) CheckedOutDefaultConverters.insert(converter.get());
     return converter.release();
 }
