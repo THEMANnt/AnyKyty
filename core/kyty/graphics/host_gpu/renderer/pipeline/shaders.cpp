@@ -92,6 +92,7 @@ using DriverClock = std::chrono::steady_clock;
 struct ShaderThreadState {
 	DriverCreation driver_creation {};
 	bool           driver_cache_written = false;
+	bool           pipeline_binary_saved = false;
 #if defined(ANYPS5_KYTY)
 	LastBinaryLookup                     last_binary_lookup;
 	std::optional<DriverClock::duration> driver_call_duration;
@@ -824,7 +825,8 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		}
 		if (restored) {
 			last.pending_known_miss = false;
-			mode = "binary";
+			mode                    = "binary";
+			ShaderTls().pipeline_binary_saved = *restored == vk::Result::eSuccess;
 			return restored;
 		}
 		if (std::string_view(lookup.reason) != "absent") {
@@ -865,6 +867,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
 	if (capture_lease) capture_lease->Finish(saved);
+	ShaderTls().pipeline_binary_saved = saved;
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
@@ -889,7 +892,20 @@ void NoteDriverCacheWritten(bool written) noexcept {
 	ShaderTls().driver_cache_written = written;
 }
 
+bool ConsumePipelineBinarySaved() noexcept {
+	return std::exchange(ShaderTls().pipeline_binary_saved, false);
+}
+
+void NotePipelineBinarySaved(bool saved) noexcept {
+	ShaderTls().pipeline_binary_saved = saved;
+}
+
 #if defined(ANYPS5_KYTY)
+
+uint64_t DriverPipelineCompileCount() noexcept {
+	std::scoped_lock lock(g_driver_compile_mutex);
+	return g_driver_compile_totals[0].calls + g_driver_compile_totals[1].calls + g_driver_compile_totals[2].calls;
+}
 
 void LogDriverCompileSummary(std::string_view scope) {
 	const auto totals = [] {
@@ -1578,7 +1594,10 @@ public:
 	vk::Result Create(vk::PipelineCache cache, vk::PipelineLayout layout, vk::PipelineCreateFlags flags,
 	                  vk::Pipeline& out, bool probe = false) {
 		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
-		if (!lookup && !probe) ShaderTls().driver_cache_written = false;
+		if (!lookup && !probe) {
+			ShaderTls().driver_cache_written  = false;
+			ShaderTls().pipeline_binary_saved = false;
+		}
 		m_restored = false;
 		if (m_missing) return vk::Result::eErrorInitializationFailed;
 		pipeline_info.layout = layout;
@@ -2208,7 +2227,8 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		const ScopedDriverCreation creation({"cs", nullptr, nullptr, nullptr},
 		                                    {module.info.shader_hash, 0, 0, 0});
 		if (!lookup) {
-			ShaderTls().driver_cache_written = false;
+			ShaderTls().driver_cache_written  = false;
+			ShaderTls().pipeline_binary_saved = false;
 		}
 		const auto started = timing ? Clock::now() : Clock::time_point {};
 #if defined(ANYPS5_KYTY)

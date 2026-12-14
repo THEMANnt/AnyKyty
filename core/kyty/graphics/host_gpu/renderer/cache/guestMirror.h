@@ -210,7 +210,7 @@ public:
 	[[nodiscard]] Runs     TakeSpoiled();
 	[[nodiscard]] uint64_t UnrequestedBytes(uint64_t vaddr, uint64_t size) const noexcept;
 	void                   PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,
-	                                const std::function<bool(uint64_t)>& eligible);
+	                                const std::function<bool(uint64_t)>& eligible, bool allow_host = false);
 	static void            LimitBlocksForTest(uint64_t blocks) noexcept { s_test_block_limit.store(blocks, std::memory_order_relaxed); }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
@@ -372,6 +372,10 @@ private:
 	bool                        m_busy KYTY_GUARDED_BY(m_mutex) = false;
 	Runs                        m_spoiled KYTY_GUARDED_BY(m_mutex);
 	std::atomic<uint64_t>       m_spoiled_blocks_pending {0};
+	std::atomic<uint64_t>       m_age_epoch {0};
+	uint64_t                    m_exhausted_age_epoch = 0;
+	bool                        m_starve_exhausted    = false;
+	bool                        m_starve_skip_logged  = false;
 	std::atomic<uint64_t>       m_starved {0};
 	std::atomic<uint64_t>       m_starvations {0};
 	std::atomic<uint64_t>       m_starved_ns {0};
