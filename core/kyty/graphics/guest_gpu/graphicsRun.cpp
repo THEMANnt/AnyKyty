@@ -2793,8 +2793,15 @@ uint64_t CommandProcessor::FetchSequence(uint64_t address, uint64_t size, uint64
 
 void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain, bool dump) {
 	EXIT_IF(g_current_execution == nullptr || !g_current_execution->m_next_buffer.commands.empty());
-	const auto sequence = FetchSequence(reinterpret_cast<uint64_t>(commands.data()), commands.size_bytes(),
-	                                    std::max(std::exchange(m_fetch_sync_sequence, 0), m_rewind_fetch_sequence));
+	const auto address = reinterpret_cast<uint64_t>(commands.data());
+	const auto size = commands.size_bytes();
+	auto sequence = std::max(std::exchange(m_fetch_sync_sequence, 0), m_rewind_fetch_sequence);
+	if (m_rewind_fetch_sequence != 0 && GuestRange {address, size}.Valid()) {
+		if (const auto* write = m_pipeline->FindPendingWrite(address, size); write != nullptr) {
+			sequence = std::max(sequence, write->sequence);
+		}
+	}
+	sequence = FetchSequence(address, size, sequence);
 	g_current_execution->m_next_buffer = {.commands = commands, .fetch_sequence = sequence, .indirect = true, .dump = dump};
 	g_current_execution->m_chain = chain;
 }

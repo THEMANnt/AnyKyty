@@ -39,6 +39,7 @@ kyty_shim_cross_queue_label_dma_write	same RenderContext/GuestMirror 64 GiB spar
 kyty_shim_cross_queue_rewind_written_tail	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
 kyty_shim_cross_queue_rewind_gpu_written_tail	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
 kyty_shim_cross_queue_rewind_written_indirect_body	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
+kyty_shim_cross_queue_rewind_later_written_indirect_body	same sparse mirror requirement as kyty_shim_cross_queue_rewind_written_indirect_body
 kyty_shim_cross_queue_rewind_post_wait_dispatch	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
 kyty_shim_cross_queue_rewind_patched_next_submission	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
 kyty_shim_cross_queue_label_patched_next_submission	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)

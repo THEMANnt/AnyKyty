@@ -362,7 +362,7 @@ std::vector<Stream> rewindWrittenTail() {
     return {stream};
 }
 
-std::vector<Stream> rewindWrittenIndirectBody() {
+std::vector<Stream> rewindWrittenIndirectBody(bool write_after_rewind) {
     constexpr std::uint64_t First = Middle;
     constexpr std::uint64_t Second = Middle + Lanes * 2u;
     Words first;
@@ -382,9 +382,10 @@ std::vector<Stream> rewindWrittenIndirectBody() {
     stream.words.insert(stream.words.end(), work.begin(), work.end());
     releaseValue(stream.words, OwnLabel, 1u);
     wait(stream.words, OwnLabel, WaitEqual, 1u);
-    writeWords(stream.words, Second, replacement);
+    if (!write_after_rewind) writeWords(stream.words, Second, replacement);
     rewind(stream.words);
     append(stream.words, 0x3f, {low(First), high(First), static_cast<std::uint32_t>(first.size())});
+    if (write_after_rewind) writeWords(stream.words, Second, replacement);
     append(stream.words, 0x3f, {low(Second), high(Second), static_cast<std::uint32_t>(original.size())});
     writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
     return {stream};
@@ -766,8 +767,8 @@ int main(int argc, char** argv) {
                            : Verdict{1, "the packets after the rewind were read before the stream wrote them: label " +
                                             hex(result.labels[3])};
             };
-        } else if (scenario == "rewind_written_indirect_body") {
-            streams = rewindWrittenIndirectBody();
+        } else if (scenario == "rewind_written_indirect_body" || scenario == "rewind_later_written_indirect_body") {
+            streams = rewindWrittenIndirectBody(scenario == "rewind_later_written_indirect_body");
             judge = [](const Replay& result) -> Verdict {
                 if (result.labels[1] != Recycled || result.labels[0] != 1u || result.labels[2] != Published) {
                     return {1, "the stream, its label or the first indirect buffer did not finish"};
