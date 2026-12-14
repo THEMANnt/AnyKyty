@@ -839,6 +839,17 @@ add_test(NAME kyty_shim_plan_scratch_slots COMMAND kyty_shim_plan_scratch_slots_
 set_tests_properties(kyty_shim_plan_scratch_slots PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_plan_scratch_slots: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_table_generic_specialization_unit_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableGenericSpecializationUnit.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_table_generic_specialization_unit_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_table_generic_specialization_unit_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_table_generic_specialization_unit_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_table_generic_specialization_unit_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_table_generic_specialization_unit COMMAND kyty_shim_table_generic_specialization_unit_tests)
+set_tests_properties(kyty_shim_table_generic_specialization_unit PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_generic_specialization_unit: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_empty_buffer_variants_tests ${CMAKE_CURRENT_SOURCE_DIR}/EmptyBufferVariants.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_empty_buffer_variants_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_empty_buffer_variants_tests)
@@ -1669,6 +1680,21 @@ set_tests_properties(kyty_shim_table_draw_words PROPERTIES TIMEOUT 300 SKIP_RETU
         PASS_REGULAR_EXPRESSION "kyty_shim_table_draw_words: ok")
 if(WIN32)
     set_property(TEST kyty_shim_table_draw_words APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
+add_test_executable(kyty_shim_table_generic_specialization_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableGenericSpecialization.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_table_generic_specialization_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_table_generic_specialization_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_table_generic_specialization_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_table_generic_specialization_tests)
+add_dependencies(kyty_shim_table_generic_specialization_tests agc_frame_replay)
+add_test(NAME kyty_shim_table_generic_specialization COMMAND kyty_shim_table_generic_specialization_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_table_generic_specialization PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_generic_specialization: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_table_generic_specialization APPEND PROPERTY
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 

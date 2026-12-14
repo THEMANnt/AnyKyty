@@ -201,6 +201,8 @@ private:
 		m_type.assign(bound, 0);
 		m_owner.assign(bound, None);
 		m_ptr_class.assign(bound, None);
+		m_ptr_pointee.assign(bound, 0);
+		m_coherent.assign(bound, 0);
 		m_def_index.assign(bound, None);
 		m_base.assign(bound, 0);
 		m_deco.assign(bound, 0);
@@ -230,12 +232,22 @@ private:
 				m_body_words += inst.count;
 				if (inst.op == spv::OpSelect) m_has_select = true;
 			}
-			if (inst.op == spv::OpTypePointer && inst.result < bound) m_ptr_class[inst.result] = w[inst.first];
+			if (inst.op == spv::OpTypePointer && inst.result < bound) {
+				m_ptr_class[inst.result] = w[inst.first];
+				if (inst.count >= 4) m_ptr_pointee[inst.result] = w[inst.first + 1];
+			}
 			if (inst.op == spv::OpExtInstImport && w[inst.first] == 0x4c534c47u) m_glsl = inst.result;
 			if (inst.op == spv::OpDecorate && inst.count >= 3 && w[inst.first] < bound) {
 				uint64_t h = 0xcbf29ce484222325ull;
 				for (uint32_t k = 1; k < inst.count - 1; k++) h = (h ^ w[inst.first + k]) * 0x100000001b3ull;
 				m_deco[w[inst.first]] += h | 1;
+				if (w[inst.first + 1] == spv::DecorationCoherent || w[inst.first + 1] == spv::DecorationVolatile) {
+					m_coherent[w[inst.first]] = 1;
+				}
+			}
+			if (inst.op == spv::OpMemberDecorate && inst.count >= 4 && w[inst.first] < bound &&
+			    (w[inst.first + 2] == spv::DecorationCoherent || w[inst.first + 2] == spv::DecorationVolatile)) {
+				m_coherent[w[inst.first]] = 1;
 			}
 			if ((inst.op == spv::OpAccessChain || inst.op == spv::OpInBoundsAccessChain) && inst.result < bound) {
 				const auto base = w[inst.first];
@@ -555,12 +567,13 @@ private:
 	}
 
 	struct Function {
-		uint32_t id    = 0;
-		uint32_t begin = 0;
-		uint32_t end   = 0;
-		bool     writes = false;
-		bool     entry  = false;
-		bool     pure   = false;
+		uint32_t id            = 0;
+		uint32_t begin         = 0;
+		uint32_t end           = 0;
+		bool     writes        = false;
+		bool     entry         = false;
+		bool     pure          = false;
+		bool     reads_buffers = false;
 		std::vector<uint32_t> callees;
 	};
 
@@ -583,6 +596,19 @@ private:
 
 	bool IsFaultPointer(uint32_t pointer) const {
 		return m_fault_buffer != 0 && BaseOf(pointer) == m_fault_buffer;
+	}
+
+	bool IsCoherentPointer(uint32_t pointer) const {
+		const auto base = BaseOf(pointer);
+		if (base < m_coherent.size() && m_coherent[base] != 0) return true;
+		if (base < m_type.size()) {
+			const auto ptr_type = m_type[base];
+			if (ptr_type < m_ptr_pointee.size()) {
+				const auto pointee = m_ptr_pointee[ptr_type];
+				if (pointee < m_coherent.size() && m_coherent[pointee] != 0) return true;
+			}
+		}
+		return false;
 	}
 
 	static bool IsGvnPure(uint32_t op) {
@@ -636,7 +662,9 @@ private:
 					}
 					case spv::OpImageWrite:
 					case spv::OpCopyMemory:
-					case spv::OpCopyMemorySized: f.writes = true; break;
+					case spv::OpCopyMemorySized:
+					case spv::OpControlBarrier:
+					case spv::OpMemoryBarrier: f.writes = true; break;
 					case spv::OpExtInst:
 						if (Operand(inst, 1) == 35 || Operand(inst, 1) == 51) f.writes = true;
 						break;
@@ -674,7 +702,7 @@ private:
 		return d.op == spv::OpTypeVector && depth < 2 && Scalarish(m_words[d.first], depth + 1);
 	}
 
-	bool BodyIsPure(const Function& f, const std::vector<uint32_t>& index) {
+	bool BodyIsPure(Function& f, const std::vector<uint32_t>& index) {
 		if (f.entry || f.begin == 0 || f.begin > m_insts.size()) return false;
 		const auto& head = m_insts[f.begin - 1];
 		if (!Scalarish(head.type)) return false;
@@ -701,17 +729,22 @@ private:
 				case spv::OpReturnValue:
 				case spv::OpUnreachable:
 				case spv::OpVariable: break;
-				case spv::OpLoad:
-					switch (PointerClass(Operand(inst, 0))) {
+				case spv::OpLoad: {
+					const auto n = Operands(inst);
+					if (n > 1 && (Operand(inst, 1) & 0x39u) != 0) return false;
+					const auto pointer = Operand(inst, 0);
+					if (IsFaultPointer(pointer) || IsCoherentPointer(pointer)) return false;
+					switch (PointerClass(pointer)) {
 						case spv::StorageClassPushConstant:
 						case spv::StorageClassUniformConstant:
 						case spv::StorageClassUniform:
-						case spv::StorageClassStorageBuffer:
-						case spv::StorageClassPhysicalStorageBuffer:
 						case spv::StorageClassFunction: break;
+						case spv::StorageClassStorageBuffer:
+						case spv::StorageClassPhysicalStorageBuffer: f.reads_buffers = true; break;
 						default: return false;
 					}
 					break;
+				}
 				case spv::OpStore:
 					if (PointerClass(Operand(inst, 0)) != spv::StorageClassFunction) return false;
 					break;
@@ -737,20 +770,33 @@ private:
 		for (bool changed = true; changed;) {
 			changed = false;
 			for (auto& f: m_functions) {
-				if (!f.pure) continue;
 				for (const auto callee: f.callees) {
 					const auto ci = callee < index.size() ? index[callee] : None;
-					if (ci == None || !m_functions[ci].pure) {
+					if (ci == None) {
+						if (f.pure) {
+							f.pure  = false;
+							changed = true;
+						}
+						continue;
+					}
+					if (f.pure && !m_functions[ci].pure) {
 						f.pure  = false;
 						changed = true;
-						break;
+					}
+					if (!f.reads_buffers && m_functions[ci].reads_buffers) {
+						f.reads_buffers = true;
+						changed         = true;
 					}
 				}
 			}
 		}
 		m_pure_functions.assign(m_type.size(), 0);
+		m_reads_buffers.assign(m_type.size(), 0);
 		for (const auto& f: m_functions) {
-			if (f.pure && f.id < m_pure_functions.size()) m_pure_functions[f.id] = 1;
+			if (f.id < m_pure_functions.size()) {
+				if (f.pure) m_pure_functions[f.id] = 1;
+				if (f.reads_buffers) m_reads_buffers[f.id] = 1;
+			}
 		}
 	}
 
@@ -944,13 +990,14 @@ private:
 		}
 		if (inst.op == spv::OpFunctionCall) {
 			const auto callee = Operand(inst, 0);
-			return callee < m_pure_functions.size() && m_pure_functions[callee] != 0;
+			return callee < m_pure_functions.size() && m_pure_functions[callee] != 0 &&
+			       (!m_reads_buffers[callee] || !f.writes);
 		}
 		if (inst.op == spv::OpLoad) {
 			const auto n = Operands(inst);
 			if (n > 1 && (Operand(inst, 1) & 0x39u) != 0) return false;
 			const auto pointer = Operand(inst, 0);
-			if (IsFaultPointer(pointer)) return false;
+			if (IsFaultPointer(pointer) || IsCoherentPointer(pointer)) return false;
 			switch (PointerClass(pointer)) {
 				case spv::StorageClassPushConstant:
 				case spv::StorageClassUniformConstant:
@@ -1003,11 +1050,14 @@ private:
 	uint32_t               m_fault_buffer = 0;
 	uint32_t               m_glsl         = 0;
 	std::vector<uint32_t>  m_ptr_class;
+	std::vector<uint32_t>  m_ptr_pointee;
+	std::vector<uint8_t>   m_coherent;
 	std::vector<uint32_t>  m_base;
 	std::vector<uint64_t>  m_deco;
 	std::vector<Function>  m_functions;
 	std::vector<uint8_t>   m_entry_ids;
 	std::vector<uint8_t>   m_pure_functions;
+	std::vector<uint8_t>   m_reads_buffers;
 	std::vector<uint32_t>  m_def_index;
 	std::vector<Inst>      m_insts;
 	std::vector<uint32_t>  m_type;

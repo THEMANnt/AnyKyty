@@ -5311,6 +5311,27 @@ bool PipelineCache::SpecializeDirectResources(const ShaderRecompiler::IR::Resour
 	return ShaderRecompiler::IR::SpecializeDirectResources(plan, snapshot, specialization);
 }
 
+bool PipelineCache::SpecializeTableResources(const ShaderRecompiler::IR::ResourcePlan& plan, const ShaderParams& params,
+                                             const ShaderStageRuntime& stage,
+                                             ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	if (plan.info.images.empty() && plan.info.samplers.empty() && stage.resources != nullptr &&
+	    stage.resources->buffers.size() == plan.info.buffers.size()) {
+		ShaderRecompiler::IR::ResourceSnapshot snapshot;
+		snapshot.buffers = stage.resources->buffers;
+		return SpecializeDirectResources(plan, snapshot, specialization);
+	}
+	const auto user_data = std::span(params.user_data).first(params.user_data_count);
+	const ShaderRecompiler::IR::SrtRuntime runtime {
+	    .user_data                  = user_data,
+	    .shader_base                = params.Base(),
+	    .userdata                   = m_image_heap,
+	    .read_specialization_memory = ReadShaderGuestMemory,
+	};
+	ShaderRecompiler::IR::ResourceSnapshot snapshot;
+	const ProgramLockGuard lock(m_program_lock);
+	return ShaderRecompiler::IR::MaterializeDirectResources(plan, runtime, snapshot, specialization);
+}
+
 template <typename InputInfo>
 PipelineCache::TableProgram PipelineCache::GetTableProgram(
     const ShaderParams& params, const InputInfo& input_info,
@@ -5376,6 +5397,14 @@ void PipelineCache::RunTableJob(CompileJob& job, InputInfo& input_info) {
 			return;
 		}
 		auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
+		if (!ShaderRecompiler::IR::ResourceSpecializationFits(translated.program, *job.specialization)) {
+			refusal = translated.program.info.buffers.size() != job.specialization->buffers.size()
+			              ? "an aliased, indirect, swizzled or ADD_TID buffer"
+			              : translated.program.info.images.size() != job.specialization->images.size()
+			                    ? "an indirect image or one of dynamic mip levels"
+			                    : "an indirect sampler";
+			return;
+		}
 		module = BuildModule(job.key, options, std::move(translated), *job.specialization, {},
 		                     job.push_data_cursor, spirv, plain_spirv, &refusal);
 	}();
