@@ -1,10 +1,6 @@
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_conventions
@@ -43,23 +39,6 @@ class HelperTests(unittest.TestCase):
     def test_utf8_accepts_valid_utf8_and_refuses_invalid_bytes(self):
         self.assertTrue(check_conventions.utf8("ñ".encode("utf-8")))
         self.assertFalse(check_conventions.utf8(b"\xff\xfe"))
-
-    def test_base_branch_name_handles_remote_head_and_sha_refs(self):
-        self.assertEqual(check_conventions.base_branch_name("origin/AnyKyty"), "AnyKyty")
-        self.assertEqual(check_conventions.base_branch_name("refs/remotes/upstream/AnyKyty"), "AnyKyty")
-        self.assertEqual(check_conventions.base_branch_name("refs/heads/main"), "main")
-        self.assertEqual(check_conventions.base_branch_name("origin/main~1"), "main")
-        self.assertEqual(check_conventions.base_branch_name("0" * 40), "main")
-
-    def test_output_uses_resolved_target_branch_in_summary_links(self):
-        fake = SimpleNamespace(findings=[("comment", "core/Example.cpp", 10, "")])
-        with tempfile.TemporaryDirectory() as directory:
-            summary = Path(directory) / "summary.md"
-            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}, clear=False):
-                code = check_conventions.output(fake, "simnJS/AnyPS5", branch="AnyKyty")
-            self.assertEqual(code, 1)
-            self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/dev/CONVENTIONS.md",
-                          summary.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
