@@ -349,7 +349,7 @@ void writeWords(Words& words, std::uint64_t address, const Words& replacement) {
 }
 
 Words rewindWritingHead(std::uint64_t tail) {
-    auto words = measuredWork(GraphicsQueue, Scratch).words;
+    auto words = measuredWork(GraphicsQueue, Scratch, Heavy).words;
     releaseValue(words, OwnLabel, 1u);
     wait(words, OwnLabel, WaitEqual, 1u);
     Words replacement;
@@ -383,7 +383,7 @@ std::vector<Stream> rewindWrittenIndirectBody(bool write_after_rewind) {
     for (std::size_t word = 0; word < original.size(); ++word) {
         writeData(stream.words, Second + word * sizeof(std::uint32_t), original[word]);
     }
-    const auto work = measuredWork(GraphicsQueue, Scratch).words;
+    const auto work = measuredWork(GraphicsQueue, Scratch, Heavy).words;
     stream.words.insert(stream.words.end(), work.begin(), work.end());
     releaseValue(stream.words, OwnLabel, 1u);
     wait(stream.words, OwnLabel, WaitEqual, 1u);
@@ -416,7 +416,7 @@ Words rewindPostWaitHead(std::uint64_t tail) {
         writeData(words, Middle + word * sizeof(std::uint32_t), replacement[word]);
     }
     writeData(words, Table, low(Middle));
-    const auto work = measuredWork(GraphicsQueue, Scratch).words;
+    const auto work = measuredWork(GraphicsQueue, Scratch, Heavy).words;
     words.insert(words.end(), work.begin(), work.end());
     releaseValue(words, OwnLabel, 1u);
     wait(words, OwnLabel, WaitEqual, 1u);
@@ -436,7 +436,7 @@ std::vector<Stream> rewindPostWaitDispatch() {
 
 std::vector<Stream> patchedNextSubmission(bool rewound) {
     Stream patcher;
-    patcher.words = measuredWork(GraphicsQueue, Scratch).words;
+    patcher.words = measuredWork(GraphicsQueue, Scratch, Heavy).words;
     releaseValue(patcher.words, OwnLabel, 1u);
     wait(patcher.words, OwnLabel, WaitEqual, 1u);
     Words replacement;
