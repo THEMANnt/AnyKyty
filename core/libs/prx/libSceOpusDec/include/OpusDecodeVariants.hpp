@@ -1,10 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEOPUSDEC_INCLUDE_OPUSDECODEVARIANTS_HPP
 #define CORE_LIBS_PRX_LIBSCEOPUSDEC_INCLUDE_OPUSDECODEVARIANTS_HPP
 
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <vector>
 #include "prx/libc/include/General.hpp"
 
 namespace {
@@ -27,8 +24,8 @@ template <typename TLibrary>
 int OpusDecodeVariant(TLibrary& library, std::uint32_t errorBase, void* state, const std::uint8_t* data, int bytes, void* pcm,
                       int capacity, int priority, bool asFloat) {
     if (const int check = OpusCheckVariant(errorBase, state, data, bytes, pcm, capacity, priority)) return check;
-    if (!asFloat) return library.Decode(state, data, bytes, static_cast<std::int16_t*>(pcm), capacity);
-    return library.DecodeFloat(state, data, bytes, pcm, capacity);
+    if (asFloat) return library.Decode(state, data, bytes, static_cast<float*>(pcm), capacity);
+    return library.Decode(state, data, bytes, static_cast<std::int16_t*>(pcm), capacity);
 }
 
 template <typename TLibrary>
