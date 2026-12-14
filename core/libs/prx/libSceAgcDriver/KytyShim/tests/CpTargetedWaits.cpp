@@ -1,0 +1,674 @@
+#include "TestVulkanDevice.h"
+#include "common/emulatorConfig.h"
+#include "common/threads.h"
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/shader.h"
+#include "kernel/memory.h"
+#include "prx/libkernel/include/Api.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <semaphore>
+#include <span>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+using namespace Libs::Graphics;
+
+namespace Libs::Graphics {
+
+struct BufferCacheTestAccess {
+	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
+		cache.DiscardGpuWrites(address, size);
+	}
+};
+
+}
+
+namespace {
+
+constexpr uint32_t WriteDataOpcode       = 0x37u;
+constexpr uint32_t CondExecOpcode        = Pm4::IT_COND_EXEC;
+constexpr uint32_t SetPredicationOpcode  = Pm4::IT_SET_PREDICATION;
+constexpr uint32_t DispatchDirectOpcode  = Pm4::IT_DISPATCH_DIRECT;
+constexpr uint32_t SetShRegOpcode        = Pm4::IT_SET_SH_REG;
+constexpr uint32_t SetShRegIndirectOp    = Pm4::IT_SET_SH_REG_INDIRECT;
+constexpr uint32_t PfpSyncMeOpcode       = Pm4::IT_PFP_SYNC_ME;
+constexpr uint32_t EventWriteOpcode      = Pm4::IT_EVENT_WRITE;
+constexpr uint32_t ReleaseMemOpcode      = Pm4::IT_RELEASE_MEM;
+constexpr uint32_t WaitRegMemOpcode      = Pm4::IT_WAIT_REG_MEM;
+
+constexpr uint32_t Format32UInt = 20u;
+constexpr uint32_t VSharpControl = (0x01016facu & ~(0x7fu << 12u)) | (Format32UInt << 12u) | (3u << 28u);
+
+void Require(bool passed, const char* description) {
+	if (!passed) {
+		throw std::runtime_error(description);
+	}
+}
+
+template <typename Fn>
+struct ScopeExit {
+	Fn fn;
+	~ScopeExit() { fn(); }
+};
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred, int timeout_ms) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (pred()) {
+			return true;
+		}
+		std::this_thread::yield();
+	}
+	return pred();
+}
+
+uint32_t Low32(uint64_t value) { return static_cast<uint32_t>(value); }
+uint32_t High32(uint64_t value) { return static_cast<uint32_t>(value >> 32u); }
+
+void AppendWriteData32(std::vector<uint32_t>& cmd, uint64_t address, uint32_t value, bool predicated = false) {
+	cmd.push_back(KYTY_PM4(5, WriteDataOpcode, 0) | (predicated ? 1u : 0u));
+	cmd.push_back((5u << 8u) | (1u << 20u));
+	cmd.push_back(Low32(address) & 0xfffffffcu);
+	cmd.push_back(High32(address));
+	cmd.push_back(value);
+}
+
+void AppendReleaseMem32(std::vector<uint32_t>& cmd, uint64_t address, uint32_t value) {
+	cmd.push_back(KYTY_PM4(8, ReleaseMemOpcode, 0));
+	cmd.push_back(0x28u | (5u << 8u));
+	cmd.push_back(1u << 29u);
+	cmd.push_back(Low32(address) & 0xfffffffcu);
+	cmd.push_back(High32(address));
+	cmd.push_back(value);
+	cmd.push_back(0u);
+	cmd.push_back(0u);
+}
+
+void AppendWaitRegMem32Equal(std::vector<uint32_t>& cmd, uint64_t address, uint32_t reference) {
+	cmd.push_back(KYTY_PM4(7, WaitRegMemOpcode, 0));
+	cmd.push_back(0x13u);
+	cmd.push_back(Low32(address) & 0xfffffffcu);
+	cmd.push_back(High32(address));
+	cmd.push_back(reference);
+	cmd.push_back(UINT32_MAX);
+	cmd.push_back(0u);
+}
+
+void AppendCondExec32EqualZero(std::vector<uint32_t>& cmd, uint64_t address, uint32_t skip_dw) {
+	cmd.push_back(KYTY_PM4(5, CondExecOpcode, 0));
+	cmd.push_back(Low32(address) & 0xfffffffcu);
+	cmd.push_back(High32(address));
+	cmd.push_back(0u);
+	cmd.push_back(skip_dw & 0x3fffu);
+}
+
+void AppendSetPredication32NonZero(std::vector<uint32_t>& cmd, uint32_t condition, uint64_t address) {
+	const uint32_t flags = ((condition & 1u) << 8u) | (3u << 16u);
+	cmd.push_back(KYTY_PM4(4, SetPredicationOpcode, 0));
+	cmd.push_back(flags);
+	cmd.push_back(Low32(address) & 0xfffffff0u);
+	cmd.push_back(High32(address) & 0xffffu);
+}
+
+void AppendClearPredication(std::vector<uint32_t>& cmd) {
+	cmd.push_back(KYTY_PM4(3, SetPredicationOpcode, 0));
+	cmd.push_back(0u);
+	cmd.push_back(0u);
+}
+
+void AppendEventWrite(std::vector<uint32_t>& cmd, uint32_t event_type, uint32_t event_index) {
+	cmd.push_back(KYTY_PM4(2, EventWriteOpcode, 0));
+	cmd.push_back((event_type & 0x3fu) | ((event_index & 0xfu) << 8u));
+}
+
+void AppendPfpSyncMe(std::vector<uint32_t>& cmd) {
+	cmd.push_back(KYTY_PM4(2, PfpSyncMeOpcode, 0));
+	cmd.push_back(0u);
+}
+
+void AppendSetShRegIndirect(std::vector<uint32_t>& cmd, uint64_t table_addr, uint32_t reg_offset, uint32_t count) {
+	cmd.push_back(KYTY_PM4(5, SetShRegIndirectOp, 0));
+	cmd.push_back(Low32(table_addr) & 0xfffffffcu);
+	cmd.push_back(High32(table_addr));
+	cmd.push_back(reg_offset & 0xffffu);
+	cmd.push_back(count & 0x3fffu);
+}
+
+void AppendCsSetupAndDispatch(std::vector<uint32_t>& cmd, uint64_t code_addr, uint64_t dst_addr, uint32_t dst_size,
+                              bool bind_vsharp = true) {
+	cmd.push_back(KYTY_PM4(4, SetShRegOpcode, 0));
+	cmd.push_back(0x20cu);
+	cmd.push_back(Low32(code_addr >> 8u));
+	cmd.push_back(Low32(code_addr >> 40u));
+	cmd.push_back(KYTY_PM4(3, SetShRegOpcode, 0));
+	cmd.push_back(0x212u);
+	cmd.push_back(0u);
+	cmd.push_back(KYTY_PM4(3, SetShRegOpcode, 0));
+	cmd.push_back(0x213u);
+	cmd.push_back(4u << 1u);
+	cmd.push_back(KYTY_PM4(5, SetShRegOpcode, 0));
+	cmd.push_back(0x207u);
+	cmd.push_back(1u);
+	cmd.push_back(1u);
+	cmd.push_back(1u);
+	if (bind_vsharp) {
+		cmd.push_back(KYTY_PM4(6, SetShRegOpcode, 0));
+		cmd.push_back(0x240u);
+		cmd.push_back(Low32(dst_addr));
+		cmd.push_back(High32(dst_addr) & 0xffffu);
+		cmd.push_back(dst_size);
+		cmd.push_back(VSharpControl);
+	}
+	cmd.push_back(KYTY_PM4(5, DispatchDirectOpcode, 0));
+	cmd.push_back(1u);
+	cmd.push_back(1u);
+	cmd.push_back(1u);
+	cmd.push_back(0x41u);
+}
+
+bool HasBlockedAddress(GuestGpu& gpu, uint64_t target_address) {
+	std::array<GuestGpu::BlockedWait, 8> waits {};
+	const auto                           count = gpu.BlockedWaits(waits.data(), waits.size());
+	for (size_t i = 0; i < count; i++) {
+		if (waits[i].address == target_address) {
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32_t FinishAndReadWord(RenderContext& renderer, uint64_t address) {
+	uint32_t value = 0;
+	renderer.GetGpu().SendCommand([&] {
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Finish();
+		scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+		auto& buffers = renderer.GetBufferCache();
+		if (buffers.MayBeGpuModified(address, sizeof(value)) &&
+		    buffers.IsRegionGpuModified(address, sizeof(value))) {
+			buffers.ReadMemory(address, sizeof(value));
+		}
+		std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+	});
+	renderer.GetGpu().WaitForIdle();
+	return value;
+}
+
+std::array<uint32_t, 5> MakeStoreZeroShader(uint32_t value) {
+	return {
+	    0x7e0002ffu, value,
+	    0xe0700000u, 0x80000000u,
+	    0xbf810000u,
+	};
+}
+
+const char* ProbeKnownReleaseMemNoFalseSuspend(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint32_t Label1Val = 0x1111u;
+	constexpr uint32_t Label2Val = 0x2222u;
+	constexpr uint32_t Label3Val = 0x3333u;
+	constexpr uint32_t ShaderVal = 0x55667788u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for known RELEASE_MEM test");
+	const auto base = reinterpret_cast<uint64_t>(guest);
+	const auto code_addr = base;
+	const auto data_addr = base + Page;
+	const auto other_buf = base + 2 * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+
+	const auto shader = MakeStoreZeroShader(ShaderVal);
+	std::memcpy(guest, shader.data(), sizeof(shader));
+	ShaderMapUserData(code_addr, {.type = Prospero::ShaderBinaryType::kCs,
+	                              .code_size_bytes = static_cast<uint32_t>(sizeof(shader))});
+
+	auto* words = reinterpret_cast<volatile uint32_t*>(data_addr);
+	std::memset(reinterpret_cast<void*>(data_addr), 0, Page);
+	std::memset(reinterpret_cast<void*>(other_buf), 0, Page);
+
+	const auto label1    = data_addr + 0x00u;
+	const auto sentinel1 = data_addr + 0x10u;
+	const auto label2    = data_addr + 0x20u;
+	const auto sentinel2 = data_addr + 0x30u;
+	const auto label3    = data_addr + 0x40u;
+	const auto sentinel3 = data_addr + 0x50u;
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+
+		std::binary_semaphore gate_entered {0};
+		std::binary_semaphore gate_release {0};
+		bool gate_released = false;
+		std::binary_semaphore gate2_entered {0};
+		std::binary_semaphore gate2_release {0};
+		bool gate2_released = true;
+
+		const vk::SemaphoreTypeCreateInfo sem_type {.semaphoreType = vk::SemaphoreType::eTimeline};
+		const vk::SemaphoreCreateInfo sem_info {.pNext = &sem_type};
+		vk::Semaphore timeline_sem {};
+		Require(graphics.device.createSemaphore(&sem_info, nullptr, &timeline_sem) == vk::Result::eSuccess,
+		        "could not create timeline gate semaphore");
+		bool sem_signaled = false;
+		const ScopeExit shutdown_guard {[&] {
+			if (!sem_signaled) {
+				sem_signaled = true;
+				const vk::SemaphoreSignalInfo sig {.semaphore = timeline_sem, .value = 1};
+				(void)graphics.device.signalSemaphore(sig);
+			}
+			if (!gate_released) {
+				gate_released = true;
+				gate_release.release();
+			}
+			if (!gate2_released) {
+				gate2_released = true;
+				gate2_release.release();
+			}
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 3 * Page);
+			renderer.ShutdownGpu();
+			graphics.device.destroySemaphore(timeline_sem);
+		}};
+
+		gpu.SendCommand([&] {
+			gate_entered.release();
+			gate_release.acquire();
+		});
+		Require(gate_entered.try_acquire_for(std::chrono::seconds(2)),
+		        "execute thread did not enter gate");
+
+		std::vector<uint32_t> gfx1;
+		std::vector<uint32_t> gfx_rel;
+		std::vector<uint32_t> comp_disp;
+		std::vector<uint32_t> gfx_wait;
+		std::vector<uint32_t> gfx3_rel;
+		std::vector<uint32_t> gfx3_wait;
+		AppendReleaseMem32(gfx1, label1, Label1Val);
+		AppendEventWrite(gfx1, 0x16u, 0u);
+		AppendWaitRegMem32Equal(gfx1, label1, Label1Val);
+		AppendWaitRegMem32Equal(gfx1, sentinel1, 1u);
+		gpu.Submit(gfx1);
+
+		if (!WaitUntil([&] { return HasBlockedAddress(gpu, sentinel1); }, 1500)) {
+			failure = "same-queue RELEASE_MEM -> EVENT_WRITE(0x16) -> WAIT_REG_MEM suspended instead of reaching sentinel";
+		}
+
+		words[0x10u / 4u] = 1u;
+		gate_released = true;
+		gate_release.release();
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			gate2_released = false;
+			gpu.SendCommand([&] {
+				gate2_entered.release();
+				gate2_release.acquire();
+			});
+			Require(gate2_entered.try_acquire_for(std::chrono::seconds(2)),
+			        "execute thread did not enter second gate");
+
+			AppendReleaseMem32(gfx_rel, label2, Label2Val);
+			gpu.Submit(gfx_rel);
+
+			AppendCsSetupAndDispatch(comp_disp, code_addr, other_buf, static_cast<uint32_t>(Page));
+			gpu.SubmitCompute(0x20u, comp_disp);
+
+			AppendWaitRegMem32Equal(gfx_wait, label2, Label2Val);
+			AppendWaitRegMem32Equal(gfx_wait, sentinel2, 1u);
+			gpu.Submit(gfx_wait);
+
+			if (!WaitUntil([&] { return HasBlockedAddress(gpu, sentinel2); }, 1500)) {
+				failure = "RELEASE_MEM -> other-queue DISPATCH -> WAIT_REG_MEM suspended instead of reaching sentinel";
+			}
+
+			words[0x30u / 4u] = 1u;
+			gate2_released = true;
+			gate2_release.release();
+			gpu.WaitForIdle();
+		}
+
+		if (failure == nullptr) {
+			gpu.SendCommand([&] {
+				auto& scheduler = renderer.GetCommandScheduler();
+				scheduler.Current();
+				SubmitInfo wait_submit;
+				wait_submit.AddWait(timeline_sem, 1);
+				scheduler.Flush(wait_submit);
+			});
+
+			AppendReleaseMem32(gfx3_rel, label3, Label3Val);
+			AppendCsSetupAndDispatch(gfx3_rel, code_addr, other_buf, static_cast<uint32_t>(Page));
+			gpu.Submit(gfx3_rel);
+			gpu.WaitForIdle();
+
+			AppendWaitRegMem32Equal(gfx3_wait, label3, Label3Val);
+			AppendWaitRegMem32Equal(gfx3_wait, sentinel3, 1u);
+			gpu.Submit(gfx3_wait);
+
+			if (!WaitUntil([&] { return HasBlockedAddress(gpu, sentinel3); }, 1500)) {
+				failure = "same-queue RELEASE_MEM -> DISPATCH (executed, unpublished) -> WAIT_REG_MEM suspended";
+			}
+
+			words[0x50u / 4u] = 1u;
+			sem_signaled = true;
+			const vk::SemaphoreSignalInfo sig {.semaphore = timeline_sem, .value = 1};
+			(void)graphics.device.signalSemaphore(sig);
+			gpu.WaitForIdle();
+		}
+
+		const uint32_t v1 = FinishAndReadWord(renderer, label1);
+		const uint32_t v2 = FinishAndReadWord(renderer, label2);
+		const uint32_t v3 = FinishAndReadWord(renderer, label3);
+		const uint32_t s_out = FinishAndReadWord(renderer, other_buf);
+		if (failure == nullptr) {
+			if (v1 != Label1Val || v2 != Label2Val || v3 != Label3Val) {
+				failure = "RELEASE_MEM did not write expected label values";
+			} else if (s_out != ShaderVal) {
+				failure = "unrelated compute dispatch did not write expected value";
+			}
+		}
+	}
+	return failure;
+}
+
+const char* ProbeCpuCleanWaitCondAndIndirectRegs(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint32_t ShaderVal = 0x33445566u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for CPU-clean wait/indirect test");
+	const auto base = reinterpret_cast<uint64_t>(guest);
+	const auto code_addr = base;
+	const auto data_addr = base + Page;
+	const auto other_buf = base + 2 * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+
+	const auto shader = MakeStoreZeroShader(ShaderVal);
+	std::memcpy(guest, shader.data(), sizeof(shader));
+	ShaderMapUserData(code_addr, {.type = Prospero::ShaderBinaryType::kCs,
+	                              .code_size_bytes = static_cast<uint32_t>(sizeof(shader))});
+
+	std::memset(reinterpret_cast<void*>(data_addr), 0, Page);
+	std::memset(reinterpret_cast<void*>(other_buf), 0, Page);
+
+	auto* words = reinterpret_cast<volatile uint32_t*>(data_addr);
+	const auto cpu_label  = data_addr + 0x00u;
+	const auto cond_label = data_addr + 0x10u;
+	const auto sentinel   = data_addr + 0x20u;
+	const auto reg_table  = data_addr + 0x100u;
+
+	words[0x00u / 4u] = 0x42u;
+	words[0x10u / 4u] = 0x99u;
+	words[0x20u / 4u] = 0u;
+	words[0x100u / 4u + 0u] = Low32(other_buf);
+	words[0x100u / 4u + 1u] = High32(other_buf) & 0xffffu;
+	words[0x100u / 4u + 2u] = static_cast<uint32_t>(Page);
+	words[0x100u / 4u + 3u] = VSharpControl;
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+
+		const ScopeExit release_gate {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 3 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		std::vector<uint32_t> comp_cmd;
+		AppendCsSetupAndDispatch(comp_cmd, code_addr, other_buf, static_cast<uint32_t>(Page));
+		AppendPfpSyncMe(comp_cmd);
+		gpu.SubmitCompute(0x20u, comp_cmd);
+
+		std::vector<uint32_t> gfx_cmd;
+		AppendEventWrite(gfx_cmd, 0x16u, 0u);
+		AppendPfpSyncMe(gfx_cmd);
+		AppendSetShRegIndirect(gfx_cmd, reg_table, 0x240u, 4u);
+		AppendWaitRegMem32Equal(gfx_cmd, cpu_label, 0x42u);
+		AppendCondExec32EqualZero(gfx_cmd, cond_label, 5u);
+		AppendWriteData32(gfx_cmd, data_addr + 0x30u, 0x1234u);
+		AppendWaitRegMem32Equal(gfx_cmd, sentinel, 1u);
+		gpu.Submit(gfx_cmd);
+
+		if (!WaitUntil([&] { return HasBlockedAddress(gpu, sentinel); }, 1500)) {
+			failure = "CPU-clean WAIT_REG_MEM / COND_EXEC / SET_SH_REG_INDIRECT suspended while unrelated queue work was in flight";
+		}
+
+		words[0x20u / 4u] = 1u;
+		gpu.WaitForIdle();
+
+		const uint32_t cond_out = FinishAndReadWord(renderer, data_addr + 0x30u);
+		const uint32_t s_out    = FinishAndReadWord(renderer, other_buf);
+		if (failure == nullptr && cond_out != 0x1234u) {
+			failure = "COND_EXEC unexpectedly skipped body when label was nonzero";
+		} else if (failure == nullptr && s_out != ShaderVal) {
+			failure = "unrelated compute dispatch did not write expected value";
+		}
+	}
+	return failure;
+}
+
+const char* ProbeShaderWriteSafety(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint32_t StoreTwo = 2u;
+	constexpr uint32_t StoreZero = 0u;
+	constexpr uint32_t SentinelMagic = 0x13572468u;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 6 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for shader-write safety test");
+	const auto base = reinterpret_cast<uint64_t>(guest);
+	const auto code_two   = base;
+	const auto code_zero  = base + 0x100u;
+	const auto code_table = base + 0x200u;
+	const auto code_magic = base + 0x300u;
+	const auto data_addr  = base + Page;
+	const auto wrong_buf  = base + 2 * Page;
+	const auto right_buf  = base + 3 * Page;
+	const auto reg_table  = base + 4 * Page;
+	const auto label_page = base + 5 * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 6 * Page); }};
+
+	const auto sh_two = MakeStoreZeroShader(StoreTwo);
+	std::memcpy(reinterpret_cast<void*>(code_two), sh_two.data(), sizeof(sh_two));
+	ShaderMapUserData(code_two, {.type = Prospero::ShaderBinaryType::kCs,
+	                             .code_size_bytes = static_cast<uint32_t>(sizeof(sh_two))});
+
+	const auto sh_zero = MakeStoreZeroShader(StoreZero);
+	std::memcpy(reinterpret_cast<void*>(code_zero), sh_zero.data(), sizeof(sh_zero));
+	ShaderMapUserData(code_zero, {.type = Prospero::ShaderBinaryType::kCs,
+	                              .code_size_bytes = static_cast<uint32_t>(sizeof(sh_zero))});
+
+	const auto sh_magic = MakeStoreZeroShader(SentinelMagic);
+	std::memcpy(reinterpret_cast<void*>(code_magic), sh_magic.data(), sizeof(sh_magic));
+	ShaderMapUserData(code_magic, {.type = Prospero::ShaderBinaryType::kCs,
+	                               .code_size_bytes = static_cast<uint32_t>(sizeof(sh_magic))});
+
+	const std::array<uint32_t, 17> sh_table {
+	    0x7e0002ffu, Low32(right_buf),
+	    0xe0700000u, 0x80000000u,
+	    0x7e0002ffu, High32(right_buf) & 0xffffu,
+	    0xe0700004u, 0x80000000u,
+	    0x7e0002ffu, static_cast<uint32_t>(Page),
+	    0xe0700008u, 0x80000000u,
+	    0x7e0002ffu, VSharpControl,
+	    0xe070000cu, 0x80000000u,
+	    0xbf810000u,
+	};
+	std::memcpy(reinterpret_cast<void*>(code_table), sh_table.data(), sizeof(sh_table));
+	ShaderMapUserData(code_table, {.type = Prospero::ShaderBinaryType::kCs,
+	                               .code_size_bytes = static_cast<uint32_t>(sizeof(sh_table))});
+
+	std::memset(reinterpret_cast<void*>(data_addr), 0, Page);
+	std::memset(reinterpret_cast<void*>(wrong_buf), 0, Page);
+	std::memset(reinterpret_cast<void*>(right_buf), 0, Page);
+	std::memset(reinterpret_cast<void*>(reg_table), 0, Page);
+	std::memset(reinterpret_cast<void*>(label_page), 0, Page);
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 6 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		const auto label_a      = label_page + 0x00u;
+		const auto after_marker = data_addr + 0x00u;
+		std::vector<uint32_t> cmd_a;
+		AppendReleaseMem32(cmd_a, label_a, 1u);
+		AppendCsSetupAndDispatch(cmd_a, code_two, label_a, 16u);
+		AppendWaitRegMem32Equal(cmd_a, label_a, 1u);
+		AppendWriteData32(cmd_a, after_marker, 0xBADu);
+		gpu.Submit(cmd_a);
+
+		if (!WaitUntil([&] { return HasBlockedAddress(gpu, label_a); }, 1500)) {
+			failure = "same-queue shader overwrite of RELEASE_MEM label did not suspend WAIT_REG_MEM";
+		} else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			if (*reinterpret_cast<volatile uint32_t*>(after_marker) != 0u) {
+				failure = "WAIT_REG_MEM passed despite intervening shader overwrite of RELEASE_MEM label";
+			}
+		}
+
+		std::vector<uint32_t> unblock_a;
+		AppendWriteData32(unblock_a, label_a, 1u);
+		gpu.SubmitCompute(0x20u, unblock_a);
+		gpu.WaitForIdle();
+		if (failure == nullptr && FinishAndReadWord(renderer, after_marker) != 0xBADu) {
+			failure = "WAIT_REG_MEM did not resume after label was restored to 1";
+		}
+
+		if (failure == nullptr) {
+			const auto pred_label    = label_page + 0x100u;
+			const auto branch_marker = data_addr + 0x10u;
+			const auto done_marker   = data_addr + 0x20u;
+			*reinterpret_cast<volatile uint32_t*>(pred_label) = 1u;
+			std::vector<uint32_t> cmd_b;
+			AppendCsSetupAndDispatch(cmd_b, code_zero, pred_label, 16u);
+			AppendSetPredication32NonZero(cmd_b, 1u, pred_label);
+			AppendWriteData32(cmd_b, branch_marker, 0xBADu, true);
+			AppendClearPredication(cmd_b);
+			AppendWriteData32(cmd_b, done_marker, 1u);
+			gpu.Submit(cmd_b);
+			gpu.WaitForIdle();
+			const uint32_t done_val   = FinishAndReadWord(renderer, done_marker);
+			const uint32_t branch_val = FinishAndReadWord(renderer, branch_marker);
+			const uint32_t pred_val   = FinishAndReadWord(renderer, pred_label);
+			if (done_val != 1u || branch_val != 0u || pred_val != 0u) {
+				failure = "SET_PREDICATION read stale CPU value instead of shader-written zero";
+			}
+		}
+
+		if (failure == nullptr) {
+			auto* reg_words = reinterpret_cast<volatile uint32_t*>(reg_table);
+			reg_words[0] = Low32(wrong_buf);
+			reg_words[1] = High32(wrong_buf) & 0xffffu;
+			reg_words[2] = static_cast<uint32_t>(Page);
+			reg_words[3] = VSharpControl;
+
+			std::vector<uint32_t> cmd_c;
+			AppendCsSetupAndDispatch(cmd_c, code_table, reg_table, 64u);
+			AppendPfpSyncMe(cmd_c);
+			AppendSetShRegIndirect(cmd_c, reg_table, 0x240u, 4u);
+			AppendCsSetupAndDispatch(cmd_c, code_magic, 0u, 0u, false);
+			gpu.Submit(cmd_c);
+			gpu.WaitForIdle();
+
+			const uint32_t right_word = FinishAndReadWord(renderer, right_buf);
+			const uint32_t wrong_word = FinishAndReadWord(renderer, wrong_buf);
+			if (right_word != SentinelMagic || wrong_word != 0u) {
+				failure = "SET_SH_REG_INDIRECT after PFP_SYNC_ME read stale CPU register table instead of shader-written descriptor";
+			}
+		}
+
+		if (failure == nullptr) {
+			const auto pred_label2    = label_page + 0x200u;
+			const auto sync_label     = label_page + 0x300u;
+			const auto branch_marker2 = data_addr + 0x30u;
+			const auto done_marker2   = data_addr + 0x40u;
+			*reinterpret_cast<volatile uint32_t*>(pred_label2) = 1u;
+
+			std::vector<uint32_t> comp_d;
+			AppendCsSetupAndDispatch(comp_d, code_zero, pred_label2, 16u);
+			AppendReleaseMem32(comp_d, sync_label, 1u);
+			gpu.SubmitCompute(0x20u, comp_d);
+
+			std::vector<uint32_t> gfx_d;
+			AppendWaitRegMem32Equal(gfx_d, sync_label, 1u);
+			AppendSetPredication32NonZero(gfx_d, 1u, pred_label2);
+			AppendWriteData32(gfx_d, branch_marker2, 0xBADu, true);
+			AppendClearPredication(gfx_d);
+			AppendWriteData32(gfx_d, done_marker2, 1u);
+			gpu.Submit(gfx_d);
+			gpu.WaitForIdle();
+
+			const uint32_t done_val2   = FinishAndReadWord(renderer, done_marker2);
+			const uint32_t branch_val2 = FinishAndReadWord(renderer, branch_marker2);
+			const uint32_t pred_val2   = FinishAndReadWord(renderer, pred_label2);
+			if (done_val2 != 1u || branch_val2 != 0u || pred_val2 != 0u) {
+				failure = "cross-queue RELEASE_MEM -> WAIT_REG_MEM -> SET_PREDICATION missed shader-written zero";
+			}
+		}
+	}
+	return failure;
+}
+
+int RunAllProbes() {
+	try {
+		Common::InitializeThreads();
+		Config::Initialize();
+		Config::Load(Config::ConfigOptions {});
+		KytyShimTests::TestVulkanDevice gpu;
+		if (const auto* unavailable = gpu.Initialize(false, true)) {
+			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: %s, no usable Vulkan device (%s)\n",
+			             required ? "FAILED" : "skipped", unavailable);
+			return required ? 1 : 77;
+		}
+		Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
+		if (const auto* failure = ProbeKnownReleaseMemNoFalseSuspend(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeCpuCleanWaitCondAndIndirectRegs(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeShaderWriteSafety(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		std::printf("kyty_shim_cp_targeted_waits: ok\n");
+		return 0;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", error.what());
+		return 1;
+	}
+}
+
+}
+
+extern "C" int RunKytyCpTargetedWaitsTest() {
+	return RunAllProbes();
+}
