@@ -1056,9 +1056,15 @@ class ScriptClassSelectionTests(unittest.TestCase):
             "tools/tests/test_a.py": self.CASES}), {})
 
     def test_a_method_selector_does_not_run_its_whole_class(self):
+        cases = self.CASES.replace("    def test_a", "    def test_other(self):\n        pass\n\n    def test_a")
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
-            "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["ATests"]})
+            "tools/tests/test_a.py": cases}), {"tools/tests/test_a.py": ["ATests"]})
+
+    def test_every_method_selected_covers_the_class(self):
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+            "tools/tests/test_a.py": self.CASES}), {})
 
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({

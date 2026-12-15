@@ -14,7 +14,7 @@ Python must be found during CMake configuration for Python tests to be registere
 
 This mode builds the conversion tool and its tests on Linux, Windows and macOS, including Apple Silicon. macOS uses AppleClang from the Xcode command-line tools (`xcode-select --install`); CMake and Ninja come from Homebrew (`brew install cmake ninja`). Windows uses MinGW-w64 GCC with C++20 support and accepts distributions with static or shared runtimes; the full build also requires the exception support described below. The executable is `build-relinker/core/relinker/relinker` (`relinker.exe` on Windows with Ninja).
 
-The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-O with `--macos` ([usage](../user/USAGE.md#input-and-conversion)). Converted games need system libraries built for the target OS and a compatible x86-64 host. This mode does not build those libraries, and releases ship them for Linux and Windows only. Tests inspect all three output formats; execution checks run only on their compatible hosts.
+The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-O with `--macos` ([usage](../user/USAGE.md#input-and-conversion)). Converted games need system libraries built for the target OS and a compatible x86-64 host. This mode does not build those libraries, and releases ship them for Linux and Windows only. Tests inspect all three output formats; execution checks run only on their compatible hosts. On Apple Silicon a native build compiles out the execution checks of the `*_lowering` tests, which then pass without running the lowered code; add `-DCMAKE_OSX_ARCHITECTURES=x86_64` to the configure command to run them through Rosetta, as the `x86_64` macOS relinker job does.
 
 Use a separate build directory for the full build.
 
@@ -32,6 +32,8 @@ build-fuzz/tests/relinker_conversion_fuzzer build-fuzz/fuzz-corpus -fork=2 -max_
 `relinker_fuzz_seeds.py` writes the executables built by the relinker's Python tests as seeds, one per target system. With `BUILD_TESTING=ON`, CTest runs 20000 inputs from an empty corpus as `relinker_conversion_fuzzer`. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one with `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
 
 `tools/relinker_seed_manifest.py <corpus>` describes each file of a flat fuzz corpus as one JSON object: its name, its size, the SHA-256 of its content and its first byte, which selects the target system.
+The JSON has a `seeds` array in filename order. An empty seed has a null `selector`. The corpus must be a flat directory
+of regular files. Subdirectories and symbolic links are rejected.
 
 ## Full build
 
@@ -61,22 +63,48 @@ fi
 python3 tools/select_tests.py ctest build --output-on-failure
 ```
 
-`dump` reads the header dependencies recorded by a built tree, so build before dumping. `select` writes `select.ninja` and `select.tests` into the build directory; `ninja -f select.ninja selected` builds only the selected targets (when the change selects the full run, or the graph file is missing, `select` removes `select.ninja` and writes none, so run `cmake --build build` instead, as CI does), and the `ctest` subcommand runs only the selected tests. A change to `CMakeLists.txt`, `core/libs/CMakeLists.txt`, `3rdparty/`, `cmake/`, `.gitmodules`, the build workflow or `tools/select_tests.py` selects the full run. The `select=true` CI build uses the same selection.
+`dump` reads the header dependencies recorded by a built tree, so build before dumping. `select` writes `select.ninja` and `select.tests` into the build directory; `ninja -f select.ninja selected` builds only the selected targets (when the change selects the full run, or the graph file is missing, `select` removes `select.ninja` and writes none, so run `cmake --build build` instead, as CI does), and the `ctest` subcommand verifies the saved test names before running the selection. Rerun `select` and build the selected targets again if CTest reports changed registrations. A change to `CMakeLists.txt`, `core/libs/CMakeLists.txt`, `3rdparty/`, `cmake/`, `.gitmodules`, the build workflow or `tools/select_tests.py` selects the full run. The `select=true` CI build uses the same selection.
+
+To build for a specific test instead of selecting by changed files, configure a Ninja build with
+`BUILD_TESTING=ON`. Use `targets` to print the Ninja build outputs for a CTest regular expression,
+one per line, including the outputs used by fixtures that CTest adds. For example, in a full Linux
+build:
+
+```sh
+python3 tools/select_tests.py targets build '^guest_sysmodule$'
+```
+
+Pass the printed outputs to `cmake --build build --target <outputs...>`, then run
+`ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
+produce no build outputs. A regular expression that matches no tests is an error.
+
+Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
+its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
+the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
+`executable_outputs` lists distinct build outputs recorded as the selected tests' executables. It omits
+scripts without a build executable and does not list every argument or fixture target. CTest can add fixtures
+when it runs the selection. Use `targets` on the configured tree to resolve a test regex before building.
+`paths_without_exact_match` lists changed paths absent from selected executable inputs, command arguments
+and registration files, even when a directory fallback selects tests. Both fields are null for a full run.
+Use repository-relative Git paths with forward slashes. Review unmatched paths against the wider component
+and check the graph's configuration and age. An exact input match does not establish behavioral coverage.
 
 [`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
 
 ## Requirements
 
 - x86-64, Git, CMake 3.22.1 or newer for the default full build with bundled dependencies, 3.24 or newer on macOS (bundled glslang, SPIRV-Tools and Vulkan-Headers declare 3.22.1, bundled SDL's Apple configuration 3.24, and the test build's CMake scripts use `file(COPY_FILE)`, added in CMake 3.21; `CMakeLists.txt` declares 3.20), Ninja, C++20.
-- Linux display refresh queries require SDL's XRandR support (`libxrandr-dev` on Debian/Ubuntu; `libXrandr-devel` on Fedora). Bundled SDL configuration fails without it. Keep `SDL_X11_XRANDR` enabled.
-- Linux: GCC, G++ (`gcc-c++` on Fedora), binutils. SDL's X11 backend requires X11 and Xext development headers (`libx11-dev` and `libxext-dev` on Debian/Ubuntu; `libX11-devel` and `libXext-devel` on Fedora). SDL's Wayland backend requires the Wayland, xkbcommon and EGL development files (`libwayland-dev`, `libxkbcommon-dev` and `libegl-dev` on Debian/Ubuntu; `wayland-devel`, `libxkbcommon-devel` and `mesa-libEGL-devel` on Fedora), and `libdecor-0-dev` (`libdecor-devel`) for window decorations on GNOME. SDL loads both backends at run time and prefers Wayland when `WAYLAND_DISPLAY` is set; `SDL_VIDEODRIVER=x11` selects X11 (XWayland). Titles that bundle their own SDL read `SDL_VIDEODRIVER` too, and some of them fail to start with `x11`. Without the Wayland files configuration still succeeds, and the build uses X11 only. Audio output needs SDL's PipeWire, PulseAudio or ALSA backend, built from their development files (`libpipewire-0.3-dev`, `libpulse-dev` and `libasound2-dev` on Debian/Ubuntu; `pipewire-devel`, `pulseaudio-libs-devel` and `alsa-lib-devel` on Fedora). SDL loads them at run time. Without any of them SDL keeps only its silent dummy and disk drivers, so configuration fails.
+- Linux display refresh queries require SDL's XRandR support (`libxrandr-dev` on Debian/Ubuntu; `libXrandr-devel` on Fedora and openSUSE). Bundled SDL configuration fails without it. Keep `SDL_X11_XRANDR` enabled.
+- Linux: GCC, G++ (`gcc-c++` on Fedora and openSUSE), binutils. SDL's X11 backend requires X11 and Xext development headers (`libx11-dev` and `libxext-dev` on Debian/Ubuntu; `libX11-devel` and `libXext-devel` on Fedora and openSUSE). SDL's Wayland backend requires the Wayland, xkbcommon and EGL development files (`libwayland-dev`, `libxkbcommon-dev` and `libegl-dev` on Debian/Ubuntu; `wayland-devel`, `libxkbcommon-devel` and `mesa-libEGL-devel` on Fedora; `wayland-devel`, `libxkbcommon-devel` and `Mesa-libEGL-devel` on openSUSE), and `libdecor-0-dev` (`libdecor-devel` on Fedora and openSUSE) for window decorations on GNOME. SDL loads both backends at run time and prefers Wayland when `WAYLAND_DISPLAY` is set; `SDL_VIDEODRIVER=x11` selects X11 (XWayland). Titles that bundle their own SDL read `SDL_VIDEODRIVER` too, and some of them fail to start with `x11`. Without the Wayland files configuration still succeeds, and the build uses X11 only. Audio output needs SDL's PipeWire, PulseAudio or ALSA backend, built from their development files (`libpipewire-0.3-dev`, `libpulse-dev` and `libasound2-dev` on Debian/Ubuntu; `pipewire-devel`, `pulseaudio-libs-devel` and `alsa-lib-devel` on Fedora; `pipewire-devel`, `libpulse-devel` and `alsa-devel` on openSUSE). SDL loads them at run time. Without any of them SDL keeps only its silent dummy and disk drivers, so configuration fails.
 - The Kyty GPU driver is part of every full build and is compiled by Clang in a sub-project, against the libstdc++ of the GCC that builds the rest: Linux needs `clang`, `clang++` and `ld.lld` of LLVM 21 on `PATH`, and Windows an LLVM release for `x86_64-w64-windows-gnu`. [AnyKyty: Building](../user/ANYKYTY.md#building) has the commands; there is no option to choose another GPU driver.
 - Fedora: if CMake reports `Could NOT find Threads`, install `glibc-static` and `libstdc++-static` with `sudo dnf install glibc-static libstdc++-static`, then rerun configuration. The project enables static executable linking, and FFmpeg's thread check needs these libraries.
 - Windows: x86-64 MinGW-w64 GCC with POSIX threads. The compiler must provide DWARF exceptions with `-fno-asynchronous-unwind-tables`, or SEH exceptions for System V ABI functions; CMake checks these capabilities. WinLibs GCC 15.2.0 (`x86_64-ucrt-posix-seh`, release [`15.2.0posix-14.0.0-ucrt-r7`](https://github.com/brechtsanders/winlibs_mingw/releases/tag/15.2.0posix-14.0.0-ucrt-r7)) uses DWARF. [MSYS2 UCRT64 GCC](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-gcc) 16.2.0-6 uses SEH. Add the selected toolchain's `bin` directory to `PATH` before configuring.
 - Windows antivirus software can block or quarantine the executables that the relinker tests create and run, which fails `optional_plt`, `empty_tls`, `windows_address_space`, `windows_bss`, `windows_fixed_base`, `windows_icon`, `loadexec_arguments`, `exec_arguments` and `exec_sys_*_arguments`. CTest sets `TMPDIR`, `TEMP` and `TMP` of the relinker tests to `core/relinker/test-temp` in the build directory, so setting them before running `ctest` does not move these files; add that directory (or the build directory if `relinker.exe` itself is quarantined) to the scanner's exclusions instead.
 - FFmpeg binaries are downloaded during configuration unless `FFMPEG_PREBUILT_DIR` is set. With the WinLibs CMake, the download fails with status 60 (`SSL peer certificate or SSH remote key was not OK`) unless `SSL_CERT_FILE` names a CA bundle, for example `C:\Program Files\Git\ucrt64\etc\ssl\certs\ca-bundle.crt` from Git for Windows 2.56 and later (`mingw64` instead of `ucrt64` before 2.56), as in CI.
 - Smart App Control (Windows 11) blocks the executables the build and the relinker tests produce, because none of them is signed, and it is not an antivirus setting, so scanner exclusions do not apply to it. The Python relinker tests then fail with `OSError: [WinError 4551] An Application Control policy has blocked this file` when they start `relinker.exe` or a converted program, and CTest reports the native test executables as `Not Run` (`Process not started`). `VerifiedAndReputablePolicyState` under `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy` is 1 while it is on and 0 once it is off. Turn it off under Windows Security > App & browser control > Smart App Control settings before building; only recent Windows updates allow turning it back on afterwards without a reinstall.
+- Microsoft Defender can remove the program that the relinker test `windows_guest_main_stack_entry` converts (`core/relinker/test-temp/anyps5-main-stack-*/output.exe` in the build directory) as `Trojan:Win32/Wacatac.B!ml`. The test then stops with `OSError: [WinError 225]` when it starts that program. Add `core/relinker/test-temp` to the scanner's exclusions, as above.
 - Bitdefender Advanced Threat Defense hooks Windows calls that `sceKernelRaiseException` makes while its target thread is suspended. When the target is suspended inside ntdll's exception dispatch while it holds an ntdll lock, the hook waits for that lock and `guest_raise_exception` hangs until its timeout. A scanning exception for the build directory does not prevent it; add `guest_raise_exception_tests.exe` to the Advanced Threat Defense exceptions.
+- NVIDIA Control Panel's Manage 3D settings > Texture filtering - Quality at High performance applies to Vulkan as well: linear mip filtering then samples fractional LODs at other values (LOD 0.5 as 0.875 on an RTX 5080 with driver 621.14), while High quality samples them exactly and Quality, the default, passes these tests. When the absolute linear mip blend checks of `agc_driver_image_plane_address_on_line` or the LOD bias case of `agc_driver_image_sample_lod_clamp` fail, the test measures the driver's explicit or gradient LODs and reports the checks as skipped, naming the setting, if the driver remaps them; otherwise the failure stands. Titles render with the remapped LODs too.
 
 `tools/package_release.py --output <dir>` writes the release packages. With `--docs <dir>` it collects the documentation into the output folder. Otherwise `--platform` picks the package: `headers` writes the public header package for `--version` (and takes no `--build` or `--revision`); `linux`, `windows` and `web` package the build tree given by `--build` for `--version`, and `web` also needs `--revision`, which the other platforms refuse.
 
@@ -91,6 +119,11 @@ Changes to the converter or its frontend reach Pages through a release. Progress
 Run this command from a Git checkout that contains the commit recorded in the release's converter ZIP. If a shallow checkout is missing that commit, fetch the matching release tag from the upstream repository first.
 
 `tools/prepare_release_notes.py --input <notes> --body <body> --full <full>` prepares GitHub release notes that fit the release-body limit (`BODY_LIMIT` characters in the script): the short body goes to `--body` and the full notes to `--full`. With `--check` it writes nothing and exits with status 1 when either output is missing or stale.
+
+The input is the JSON response with the generated notes in its `body` string. If you specify `--marker`, it goes
+only in the short body and counts toward its limit. Supply the same marker in `--check` to verify those outputs.
+If the body exceeds its budget, the tool removes the generated `What's Changed` section when present.
+The original notes go to `--full`. If the body still exceeds the limit, the command fails before replacing either output.
 
 ## Commands
 
@@ -118,6 +151,10 @@ target counts as up to date, so a stale patched module is not rebuilt.
 
 `tools/public_headers_manifest.py [--root <dir>]` inventories the inputs of the public header package, with a content hash for each file, without creating an archive. `--root` defaults to the repository that contains the script.
 
+Each manifest entry uses its path in the archive, such as `include/anyps5/...` or `LICENSE`. The `headers` count
+excludes the license. Compare `entries` by `path`, using `size` in bytes and `sha256` to find changed inputs before
+building an archive.
+
 ## Windows setup and troubleshooting
 
 The full build also requires Python 3 for glslang and Git for Windows with Bash for libusb's version-header generation. A minimal Git installation without Bash is insufficient for the full build.
@@ -144,7 +181,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -
 
 The documentation runs the Python tools as `python3`. With the python.org installer for Windows, which provides `python.exe` and the `py` launcher but no `python3.exe`, `python3` resolves to the Microsoft Store alias in `WindowsApps`, which prints `Python was not found` and exits with code 9009 (49 in Git Bash). Installs that provide `python3.exe`, such as the Python Install Manager, are not affected. In that case run these commands with `python` or `py -3`, for example `py -3 tools/check_conventions.py`.
 
-If `windres` reports `preprocessing failed` and Windows prints the first part of the WinLibs installation path as an unrecognized command, `windres` may be splitting the path to its preprocessor at a space. This can occur when WinLibs GCC 15.2.0 r7 is installed in a directory with spaces. With the selected WinLibs `bin` directory first on `PATH`, append the following argument to the CMake configure command.
+If `windres` reports `preprocessing failed` and Windows prints the first part of the WinLibs installation path as an unrecognized command, `windres` may be splitting the path to its preprocessor at a space. CMake 3.25 or newer with Ninja or Makefiles handles this for the relinker and test manifests by selecting the `gcc.exe` alongside `windres`. For older CMake versions, put the selected WinLibs `bin` directory first on `PATH` and append the following argument to the CMake configure command.
 
 ```powershell
 '-DCMAKE_RC_FLAGS=--preprocessor=gcc.exe --preprocessor-arg=-E --preprocessor-arg=-xc --preprocessor-arg=-DRC_INVOKED'
@@ -177,16 +214,29 @@ Project switches accept `ON` or `OFF`:
 | `-DANYPS5_ENABLE_TSAN=ON`       | `OFF`   | Build with ThreadSanitizer on Linux and link executables dynamically. The Clang-built Kyty renderer is also instrumented and uses the TSan runtime linked by the outer GCC build. Cannot be combined with `-DANYPS5_ENABLE_ASAN=ON` or `-DANYPS5_BUILD_FUZZERS=ON`. |
 | `-DANYPS5_USE_SYSTEM_DEPS=ON`    | `OFF`   | Resolve SDL2, freetype, Vulkan-Headers, SPIRV-Headers, glslang and SPIRV-Tools from the system instead of the submodules. |
 | `-DANYPS5_RELINKER_CLI=OFF`     | `ON`    | Skip the native relinker command line (`ANYPS5_BUILD_WASM` turns it off). |
-| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging.                    |
+| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging: each flip appends a `[FrameTiming]` line to `frame-timing.log` in the game's working directory. `python3 tools/frame_timing_report.py frame-timing.log --from S --to S` ranks its stages by milliseconds per frame, with inclusive bounds in seconds after the first logged flip. |
 | `-DAPS5_ENABLE_TRACY=ON`         | `OFF`   | Build the [Tracy](#tracy) profiler client into the agc driver. |
 | `-DAPS5_AGC_CREATE_LOG=OFF`      | `ON`    | Stop logging the status of successful `sceAgcCreateShader` calls (`libSceAgcVsh`). |
 | `-DANYPS5_LIBRESSL_ORACLE=ON`    | `OFF`   | With `BUILD_TESTING=ON`, download LibreSSL 2.5.4 from ftp.openbsd.org at build time, check its SHA-256 and register `guest_libressl_oracle`, which compares `libSceLibreSsl` and `libSceLibreSsl3` exports with it and prints the cases and differences per function. Without the flag nothing is downloaded. |
+| `-DANYPS5_LTO=ON`                | `OFF`   | Build targets with GCC link-time optimization (`-flto`, `-fno-fat-lto-objects`), except targets in `ANYPS5_LTO_EXCLUDE`; requires GCC (`FATAL_ERROR` on other compilers). Intended for local and release GCC builds; default builds and CI keep it off. |
 
 GCC and Clang compile libc with `-ffp-contract=off` whatever the target CPU. Toolchains that default to x86-64-v3, such as GCC 15 on Ubuntu 26.04, would otherwise fuse `a * b + c` into FMA instructions, which changes the last bit of math results that must match the console.
 
 GCC compiles the project's own sources, but not those under `3rdparty/`, with `-fzero-init-padding-bits=all` when it accepts the option. Since GCC 15, `T value{}` no longer zeroes the padding of every structure, so copying such a structure into guest memory would expose host stack bytes to the guest.
 
 The [Sanitizers workflow](../../.github/workflows/sanitizers.yml) builds the full runtime on Ubuntu with `-DANYPS5_ENABLE_ASAN=ON` and UBSan (`-fsanitize=undefined -fno-sanitize=vptr`) nightly at 03:41 UTC, runs every test and can be started manually with `workflow_dispatch`. It builds only the `F16ToF32Unpack`, `F64FmaSubnormals` and `RegistrationPrepareShutdown` AGC execution tests, like the Windows MSYS2 workflow. A test that fails because of the sanitizers themselves, or because of a bug whose fix is still open, is listed with the reason in [sanitizer-known-failures.txt](../../.github/sanitizer-known-failures.txt), one test per line with its sanitizers and the reason. The job summary, written by `tools/sanitizer_report.py`, separates unexpected failures from known ones and names listed tests that passed or did not run, so their entries can be removed. To repeat a run locally, set `ASAN_OPTIONS=detect_leaks=0:protect_shadow_gap=0` and `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`, so that undefined behavior fails the test.
+
+Generate a UTF-8 JSON report for each run using the same sanitizer options, test selection and known-failure list. For example, use these commands in Bash with the nightly CTest XML files:
+
+```sh
+python tools/sanitizer_report.py previous.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json > previous.json
+python tools/sanitizer_report.py current.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json > current.json
+python tools/compare_sanitizer_runs.py previous.json current.json
+```
+
+The producer writes JSON even when it exits 1 for unexpected failures. The comparison groups results by test name and prints Markdown. Use `--json` for structured output with format version 1. Previously failing tests that pass, skip, or disappear are shown separately. A changed diagnostic for a test that remains unexpectedly failing is grouped with persistent failures.
+
+The comparison exits 1 if a test is newly unexpected, including when a failing test loses its known-failure exemption. It exits 0 when there are no newly unexpected tests and 2 for invalid or unreadable input. Use `sanitizer_report.py` to check for any unexpected failure in a single run.
 
 Build configuration parameters:
 
@@ -195,17 +245,27 @@ Build configuration parameters:
 | `-DCMAKE_BUILD_TYPE=Release`           | `Debug`, `Release`, `RelWithDebInfo`, or `MinSizeRel`.             |
 | `-DCMAKE_C_COMPILER=gcc`               | C compiler name or absolute path.                                  |
 | `-DCMAKE_CXX_COMPILER=g++`             | C++ compiler name or absolute path.                                |
-| `-DFFMPEG_PREBUILT_DIR=<path>`         | Unpacked FFmpeg package for the target platform; empty by default. |
+| `-DFFMPEG_PREBUILT_DIR=<path>`         | Unpacked FFmpeg package for the target platform. The default is empty. An explicitly typed relative `PATH` value is relative to the source directory. |
 | `-DCMAKE_C_COMPILER_LAUNCHER=ccache`   | Optional C compiler cache; requires `ccache`.                      |
 | `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache` | Optional C++ compiler cache; requires `ccache`.                    |
 | `-DANYPS5_NODE=<path>`                 | Node.js 26 or newer that runs the memory64 Emscripten tests `guest_long_double` and `emscripten_module_unwind`; `node` by default, Emscripten builds only. |
 | `-DANYPS5_VIDEO_OUT_TEST_DRIVER=<driver>` | SDL video driver for the VideoOut flip tests; `windows` on Windows and `offscreen` elsewhere. |
+| `-DANYPS5_MARCH=<arch>`                | GCC `-march=<arch>` target override for host-tuned local builds (e.g. `x86-64-v3`, `native`), folded into the shader cache key; empty by default, GCC only. |
+| `-DANYPS5_LTO_JOBS=<n>`                | Parallel `-flto=<n>` codegen jobs per link when `ANYPS5_LTO=ON`; `4` by default. |
+| `-DANYPS5_LTO_LINK_JOBS=<n>`           | Concurrent Ninja link jobs in the `anyps5_lto_link` pool when `ANYPS5_LTO=ON`; `2` by default. |
+| `-DANYPS5_LTO_EXCLUDE=<targets>`       | Semicolon-separated targets built with `INTERPROCEDURAL_OPTIMIZATION OFF` when `ANYPS5_LTO=ON`; defaults to `libc;libkernel`. |
+
+For a launcher that takes arguments, quote the entire `-D` argument and separate the launcher
+executable and its arguments with semicolons. For example,
+`"-DCMAKE_C_COMPILER_LAUNCHER=my-launcher;my-option"` illustrates the list syntax; replace the
+launcher and arguments with the command used by your build. AnyPS5 forwards both the C and C++
+launcher lists to the nested libjpeg-turbo configure when building from source.
 
 SDL and FreeType settings forced by the root `CMakeLists.txt` cannot be overridden with `-D`.
 
 With `ANYPS5_USE_SYSTEM_DEPS=ON` those libraries come from the system (on Debian and Ubuntu: `libsdl2-dev`, `libfreetype-dev`, `libvulkan-dev`, `spirv-headers`, `glslang-dev`, `glslang-tools` and `spirv-tools`). A missing package, Vulkan-Headers missing AGC declarations (available since 1.4.330, including `VK_KHR_maintenance8`, `VK_KHR_present_mode_fifo_latest_ready`, `VK_KHR_shader_fma` and the Mesa KosmicKrisp driver ID), or an SDL2 without the HIDAPI joystick driver (sdl2-compat over SDL3, or a build with HIDAPI disabled, which breaks the pad and disk-audio tests), fails the configure with an error and never falls back to the submodule. The forced SDL and FreeType settings from the root `CMakeLists.txt` do not apply with the flag ON: the system SDL2 comes with whatever its distribution enabled. The prx libraries are shared objects, so SDL2 is linked from the system as a shared library; the default build keeps its own static SDL2. `ffmpeg-core`, `libjpeg-turbo`, `stb`, `VulkanMemoryAllocator`, `LibAtrac9`, `ogg`, `vorbis`, `opus`, `libusb-cmake`, `mbedtls`, `vgmstream`, `zstd`, `ZArchive` and, on Windows, `mimalloc` always stay bundled and still need `git submodule update --init`.
 
-`tools/configure_seed.py` writes the configure check results of a configured tree's `CMakeCache.txt` as an initial cache file for `cmake -C`. `--include` and `--exclude` take glob patterns on the check names, and `--stdout` prints the seed instead of writing a file. `tools/check_configure_seed.py` checks an unfiltered seed against its cache without writing anything. It compares the generated text byte for byte, so an edited seed or one generated with filters can be reported as stale. The exit status is 0 for a match, 1 for a missing or stale seed, and 2 for an input error.
+`tools/configure_seed.py` writes the configure check results of a configured tree's `CMakeCache.txt` as an initial cache file for `cmake -C`. `--include` and `--exclude` take case-sensitive glob patterns on the check names. Repeat either flag to supply several patterns. An exclusion wins even if an inclusion matches. Quote the patterns to keep the shell from expanding them. `--stdout` prints the seed instead of writing a file. `tools/check_configure_seed.py` checks an unfiltered seed against its cache without writing anything. It compares the generated text byte for byte, so an edited seed or one generated with filters can be reported as stale. The exit status is 0 for a match, 1 for a missing or stale seed, and 2 for an input error.
 
 ## HTTP locale tests
 
@@ -215,17 +275,39 @@ The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enab
 
 A ThreadSanitizer build runs its tests with `TSAN_OPTIONS=suppressions=$PWD/tools/tsan-suppressions.txt`, which silences reports from Mesa's lavapipe, the LLVM it compiles shaders with, and PulseAudio: those system libraries are not instrumented, so ThreadSanitizer cannot see their locking. The driver polls labels and fences with acquire loads, but guest memory is still written with plain stores, such as copies and replay restores, as on the console, so ThreadSanitizer also reports those stores against the polls.
 
+GCC's ThreadSanitizer runtime can stop an instrumented program at start with `FATAL: ThreadSanitizer: unexpected memory mapping` when the kernel randomizes the address space with more bits than the runtime expects; with GCC 13.3 on Ubuntu 24.04 under WSL 2, whose kernel sets `vm.mmap_rnd_bits` to 32, it happens intermittently, depending on where each run is placed. Build tools compiled in the same build, such as SQLite's generators and the shader compiler, stop the same way and fail the build. Configure with `-DBUILD_TESTING=ON`, which is off by default, and run the configure step, the build and the tests under `setarch x86_64 -R`, which turns off address randomization for that command and the programs it starts:
+
+```sh
+setarch x86_64 -R cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DANYPS5_ENABLE_TSAN=ON -DBUILD_TESTING=ON
+setarch x86_64 -R ninja -C build-tsan
+TSAN_OPTIONS=suppressions=$PWD/tools/tsan-suppressions.txt setarch x86_64 -R ctest --test-dir build-tsan
+```
+
 ## Quick syntax checks
 
-After configuring a build directory, use `tools/check_compile.py` to check the given source files. The tool reads their compile commands from `compile_commands.json` or Ninja, preserving compilation options while dropping object and dependency output options. It handles `-MF`, `-MT`, `-MQ` and `-MJ` with separate or attached values so that unused output options do not cause false failures under `-Werror`.
+After configuring a build directory, use `tools/check_compile.py` to check the given source files. The tool reads their compile commands from `compile_commands.json` or Ninja, preserving compilation options while dropping object and dependency output options. It handles `-o`, `--output`, `-MF`, `-MT`, `-MQ` and `-MJ` with separate or attached values, as well as `--write-dependencies` and `--write-user-dependencies`, so that unused output options do not write files or cause false failures under `-Werror`.
 
 ```sh
 python3 tools/check_compile.py --build build-relinker core/relinker/cli/src/CliArgs.cpp
 ```
 
+With a built Ninja tree, add `--headers` to check the compile commands of translation units that include a header. For example, `python3 tools/check_compile.py --build build-relinker --headers core/relinker/cli/include/Cli.hpp`. The tool uses recorded Ninja dependencies and reports stale or missing entries. Rebuild the affected targets if coverage is incomplete or include relationships changed since the last build. Rebuild after include changes even if the tool reports no coverage warning.
+
 Real compile errors still fail. Syntax checks do not replace a full build and test run.
 
-`tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. It does not invoke a compiler or a build tool.
+Without file arguments the tool checks the `.c`, `.cpp`, `.cc` and `.cxx` files changed since the branch left `--base` (by default `upstream/main`, then `origin/main`, then `main`), including uncommitted changes to tracked files and non-ignored untracked files, and succeeds when there are none; with `--headers` it also takes the changed headers and checks the translation units that include them. A selected source file without a compile command in the build is reported as `no compile command` and skipped; if no selected file can be checked, the run fails. `--jobs N` checks up to N translation units at once; diagnostics stay in input order.
+
+For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
+The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
+Add `--dry-run` to inspect the planned commands as JSON without running the compiler.
+The checker expands supported `@response` files before printing or running the syntax command. Relative response
+paths resolve from the compile command's working directory, including nested response files. Keep those files
+available when using a saved compilation database. Use a build configured with a GCC-style driver such as
+GCC or Clang. Expanding a response file from a CL-mode compiler does not make its arguments compatible
+with this syntax checker.
+
+`tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
+The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
 
 ## Pinned frame replay comparisons
 
@@ -256,7 +338,8 @@ Real compile errors still fail. Syntax checks do not replace a full build and te
   "trials": 3,
   "warmups": 1,
   "timeout": 120,
-  "log_mib": 16
+  "log_mib": 16,
+  "repeat": 1
 }
 ```
 
@@ -268,7 +351,9 @@ For Kyty, set `ANYPS5_GPU` in the shared environment too. The shared or per-arm 
 `KYTY76_LDS_SYNC`. Move these controls from shell exports into the recipe. The runner clears inherited `KYTY_*`
 and `KYTY76_LDS_SYNC` settings before inspection and replay. Strict replay controls `KYTY_FALLBACKS`.
 
-Each invocation uses `--strict --no-synthesize --repeat 1`. Capture inspection rejects truncated or obsolete captures before GPU replay. Each arm warms its own application cache; the resulting seed is copied into a fresh cache directory for every measured trial. Zero warmups starts every trial with an empty application cache. Trials alternate baseline/candidate and candidate/baseline order. Capture and runtime hashes are checked before and after execution. Original logs, process receipts, host reports, cache contents and every attempt remain in the bundle. Commands have a timeout and per-stream log byte bound; their owned Windows job or POSIX process group is terminated on completion, timeout or interruption.
+Before starting a comparison, run `python tools/frame_replay_compare.py validate recipe.json` to inventory the two runtime trees, check the tool paths and capture metadata, and confirm that `calls.bin` and `memory.bin` are nonempty. Preflight runs without launching either runtime or creating an output directory. The `run` command uses native tools to inspect the capture streams and check the runtime identity and GPU.
+
+Each invocation uses `--strict --no-synthesize --repeat <repeat>`; `repeat` is 1 to 100 (default 1), and a trial that completes fewer passes than it asks for is not healthy. Capture inspection rejects truncated or obsolete captures before GPU replay. Each arm warms its own application cache; the resulting seed is copied into a fresh cache directory for every measured trial. Zero warmups starts every trial with an empty application cache. Trials alternate baseline/candidate and candidate/baseline order. Capture and runtime hashes are checked before and after execution. Original logs, process receipts, host reports, cache contents and every attempt remain in the bundle. Commands have a timeout and per-stream log byte bound; their owned Windows job or POSIX process group is terminated on completion, timeout or interruption.
 
 For a pair of Kyty runtimes, add a shared `"kyty_title_id": "PPSA01234"` to stage that title ID as
 `app0/sce_sys/param.json` in each replay directory. This mode enables the Kyty shader store and copies only
@@ -282,9 +367,13 @@ The runner still records the invocation host report and the comparison bundle.
 The runner sets `KYTY_ASYNC_PIPELINES=0` for both arms' warmups and trials, including older runtimes
 that recognize the setting. Recipes cannot override it.
 
-`report.md` and `report.json` show per-arm observations, paired changes and repeatability when no known evidence problem prevents comparison. `python tools/frame_replay_compare.py report replay-results` verifies retained file hashes and regenerates the report from original logs; `--json` prints JSON. Exit 0 means the declared experiment completed without a recorded evidence problem, 2 means setup, execution or evidence was incomplete, and 130 means interrupted. None is a correctness or performance pass threshold.
+`report.md` and `report.json` show per-arm observations, paired changes and repeatability when no known evidence problem prevents comparison. With `repeat` above 1 they also compare `warm_ms_per_frame` and `warm_gpu_ms_per_frame`, the medians over passes 2 to `repeat` of each pass's milliseconds per ready frame and of its `gpu_busy_ms` per ready frame (unavailable when a compared pass has no numeric `gpu_busy_ms`), so each trial measures a process whose in-process caches its first pass filled. `python tools/frame_replay_compare.py report replay-results` verifies retained file hashes and regenerates the report from original logs; `--json` prints JSON. Exit 0 means the declared experiment completed without a recorded evidence problem, 2 means setup, execution or evidence was incomplete, and 130 means interrupted. None is a correctness or performance pass threshold.
 
-Replay throughput measures the captured driver workload, not title FPS. The comparison rejects nonzero `skipped_bytes` or `skipped_mib`. Legacy results only have `skipped_mib`, rounded to 0.1 MiB, which can hide small skips. The native result truncates `frame_ms.each` values to whole milliseconds. Reference comparisons cover final recorded display buffers, not every frame. Capture omissions, original scheduling and mapping history can remain unknown even when all reported checks match. Fresh processes do not retain in-process draw/resource caches, and per-arm application-cache seeds do not control driver caches, GPU clocks or equal cache warmness across builds. Host reports identify the selected GPU and compiled AGC commit, but do not provide a physical-device UUID or dirty state. Staged file hashes do not independently enumerate every library the OS loaded. Live-title performance claims still need the project's same-machine, same-scene summaries and traces.
+To compare several saved cases, run `python tools/frame_replay_sweep.py --case case-a replay-a --case case-b replay-b`. The bundles must use identical staged capture files, staged baseline runtime files, baseline settings, and `trials`, `warmups`, `timeout`, `log_mib` and `repeat` values. The command checks the retained evidence and prints a Markdown table of candidate revisions, changed environment keys, and trial outcomes without replaying the capture. It needs at least two cases with distinct printable labels and distinct bundle directories, and exits 2 on invalid arguments or on mismatched or tampered bundles.
+
+`python tools/frame_replay_report.py <file>` reads the JSON line of one `agc_frame_replay` run from a file holding its standard output and prints one line for the passes after the first (the only pass when there is one): the medians over those passes of milliseconds per ready frame, GPU milliseconds per ready frame (`gpu_busy_ms`), microseconds per draw (`draw_packet_ms` over `draws`), microseconds per dispatch (`dispatch_packet_ms` over `dispatches`), and draws and dispatches per ready frame. A value is `unavailable` when a summarized pass lacks one of the fields it is computed from or a count it divides by is 0. `--json` prints the same values as JSON. These are wall times of the replayed driver work, not title frame times.
+
+Replay throughput measures the captured driver workload, not title FPS. The report checks exact `skipped_bytes` when present and uses `skipped_mib` rounded to 0.1 MiB for older results. The native result truncates its `frame_ms.each` values to whole milliseconds. Reference comparisons cover final recorded display buffers, not every frame. Capture omissions, original scheduling and mapping history can remain unknown even when all reported checks match. Fresh processes do not retain in-process draw/resource caches (with `repeat` 1), and per-arm application-cache seeds do not control driver caches, GPU clocks or equal cache warmness across builds. Host reports identify the selected GPU and compiled AGC commit, but do not provide a physical-device UUID or dirty state. Staged file hashes do not independently enumerate every library the OS loaded. Live-title performance claims still need the project's same-machine, same-scene summaries and traces.
 
 ## Repeated Vulkan validation
 
@@ -306,6 +395,13 @@ Each iteration runs serially with `ANYPS5_REQUIRE_VULKAN=1`, `ANYPS5_NO_SHADER_C
 
 The gate compares VUID, synchronization-hazard and bracketed `UNASSIGNED-` validation IDs per test across all baseline and candidate iterations. A new candidate ID fails; occurrence counts are reported without treating a count increase as a new violation. Existing baseline diagnostics remain visible and do not establish a clean validation run. Parsing covers standard `Validation Error/Warning:` and `VUID/SYNC-HAZARD (ERROR/WARNING / ...)` messages in JUnit test-body output, not arbitrary application formats or verbose CTest configuration text. Retain the logs for manual review of other formats. Source identity and selected artifact hashes are checked again after testing.
 
+The output directory has `baseline/` and `candidate/` subdirectories. In each, `build-*.log` records
+configure and build commands. `iteration-N.log` holds the verbose CTest output and `iteration-N.xml` holds its
+JUnit results when CTest produced them. For a recorded test failure, use the side and iteration number in
+`report.json` to find the log and results. If configure or build failed, open the failing side's `build-*.log`.
+If an iteration is missing from the report after a CTest timeout or a JUnit parse error, look for the retained
+`iteration-N.log` in the side directories.
+
 `report.json` records the comparison and execution order. Exit 0 means the comparison completed with no detected regression, 1 means a test/coverage/layer or new diagnostic failure, 2 means setup, attribution or incomplete evidence, and 130 means interrupted. `--test-timeout` supplies CTest's default timeout; explicit test timeout properties still apply. `--timeout` bounds each configure/build/CTest command. The active POSIX process group or Windows job object is killed on completion, timeout or interruption. Repetitions report observed outcomes; they do not prove absence of intermittent faults or statistical significance.
 
 ## Write watch tests
@@ -321,6 +417,26 @@ ctest --test-dir build/write-watch --output-on-failure
 ```
 
 With `CMAKE_OSX_ARCHITECTURES=x86_64` Apple silicon runs the tests through Rosetta, which is how relinked titles run; without it they run natively. The full `BUILD_TESTING` build on macOS also registers them.
+
+## Pipe write tests
+
+The macOS pipe write readiness tests are built and tested separately, without submodules or the prx libraries; no other build registers them:
+
+```sh
+cmake -S core/libs/tests/pipe_write -B build/pipe-write -DCMAKE_BUILD_TYPE=Release
+cmake --build build/pipe-write
+ctest --test-dir build/pipe-write --output-on-failure
+```
+
+## Edge watch tests
+
+The edge watch tests are built and tested the same way:
+
+```sh
+cmake -S core/libs/tests/edge_watch -B build/edge-watch -DCMAKE_BUILD_TYPE=Release
+cmake --build build/edge-watch
+ctest --test-dir build/edge-watch --output-on-failure
+```
 
 ## Tracy
 
@@ -372,6 +488,9 @@ On Windows use `agc_frame_replay.exe` and prepend `build/core/libs/libs/unpatche
 
 `tools/frame_capture_minimize.py` shrinks a frame capture from `--capture` while a replay failure stays reproducible. It runs `--replay` on the capture first, `--confirm-runs` times (at least 2), to make sure the failure reproduces, then tries removing calls and chunks of the capture with the `--filter` program and keeps a removal only when the replay still matches `--match-regex` in its output and exits with `--expect-exit-code`. It stops after `--max-trials` replays (default 1000); `--replay-arg` passes an extra argument to the replay (`{trial_dir}` expands to a fresh folder per run). The result is written to `--output`, which must not exist yet.
 
+Repeat `--replay-arg` once for each argument. Use the equals form for flags, for example
+`--replay-arg=--frames --replay-arg='{trial_dir}/frames'`. The placeholder keeps replay output in the current trial's directory.
+
 ## Pipeline statistics
 
 Set `APS5_PIPELINE_STATS=1` to capture and print driver statistics for each newly created graphics or compute pipeline. This requires `VK_KHR_pipeline_executable_properties` and `pipelineExecutableInfo`; an unsupported device fails with an error. Statistic names and units are driver-specific. Capturing statistics can increase pipeline compilation cost. The setting is disabled by default.
@@ -393,6 +512,10 @@ Set `APS5_SAMPLE_WORKER=<file>` to sample queue worker 0 every millisecond (in p
 `APS5_SAMPLE_COMMITTER=<file>` samples queue 0's draw committer the same way and writes the same two files. The committer records the draws the worker hands over (`APS5_PIPELINED_DRAWS`), so when the worker's stacks wait in `DrawPipeline::Enqueue`, its stacks show what bounds the frame. It starts with the first pipelined draw; with `APS5_PIPELINED_DRAWS=0` nothing is sampled.
 
 `APS5_SAMPLE_THREADS=<file>` samples every thread of the process every 2 ms and writes the 40 hottest addresses of each busy thread to `<file>`, 12 frames deep and through `.pdata` only, under a `thread <id> samples <n>` line per thread and with the same `# module` lines. The samplers exist only on Windows; the addresses are symbolized offline with `tools/symbolize_samples.py`, which adds up all threads or, with `--thread <id>`, keeps one.
+For `--since`, a selected thread with 40 address rows in either snapshot makes the window unavailable because
+the sampler may have omitted cumulative counts. Use complete worker or committer samples to measure that window.
+
+Compare two Windows sampler text files of the same kind with `python tools/symbolize_samples.py before.txt --libs before/libs --compare after.txt --compare-libs after/libs`. Use each build's own libraries and collect both captures with the same workload and sampler settings. The report shows recorded counts and percentage-point changes, with separate counts for unresolved and unlisted samples. Add `--json` for a machine-readable report.
 
 ## Performance trace
 
@@ -422,7 +545,7 @@ The switch combines with `APS5_TRACE_FRAMES` or `APS5_TRACE_SECONDS`. The interv
 
 Set `APS5_TRACE_BENCH=1` together with `APS5_TRACE_SUMMARY_EVERY` to also keep every interval's frame times for a benchmark report. At each interval the presenter hands the kept intervals to a writer thread, which formats and compresses the file and rewrites `aps5-bench-<commit>-<pid>.json.gz` in `APS5_TRACE_DIR` or the working directory: one JSON object with `format` (`aps5-bench/1`), the identity fields of the summary line (`commit`, `dirty`, `env`, `gpu`, `driver`, `os`, `cpu`, `cpu_threads`, `memory_mib` and, with `param.json`, `title_id`, `title` and `content_version`), `intervals_dropped` and `intervals`. Each interval has `start_s`, `end_s`, `first_present`, `resolution`, `gpu_busy_ms` (the interval's total) and `frame_us`, the whole microseconds between consecutive presents. The file keeps the last 240 intervals; `intervals_dropped` counts older ones it no longer holds. Any other value, or the switch without `APS5_TRACE_SUMMARY_EVERY`, fails the first present. The file is written to `<name>.tmp` and then moved over the previous one, so a crash or kill during a rewrite leaves the last complete report. Only the newest report waits for the writer: one handed over while an older one is still pending replaces it. The frame times cost 4 bytes per present in memory.
 
-`python tools/trace_digest.py aps5-summary.jsonl` prints the interval lines of such a file as one row per interval (frame p50, p90, p99, max, GPU busy per present, the busiest queue worker and the largest phase) and a text sparkline of the frame p99 and of the GPU busy time; lines of window captures in the file are skipped, and changes to build, environment, host, resolution or title metadata between intervals are reported. `--json` prints the rows, the first interval's identity and the indices of identity changes as JSON. For an automatic search between known-good and known-bad commits, see [`tools/performance_bisect.py`](PERFORMANCE_BISECT.md).
+`python tools/trace_digest.py aps5-summary.jsonl` prints the interval lines of such a file as one row per interval (frame p50, p90, p99, max, GPU busy per present, process CPU per present when the lines have it, the busiest queue worker and the largest phase), a table of the allocations and frees of each interval by `device_allocations` owner, with their MiB, a table of the submits per present by cause with the waits for GPU writes and their milliseconds per present, a table of each traced thread's CPU per present when the lines have it (`-` where a line has no reading for that thread), and a text sparkline of the frame p99, of the GPU busy time and, when the lines have it, of the process CPU time; lines of window captures in the file are skipped, and changes to build, environment, host, resolution or title metadata between intervals are reported. `--json` prints the rows, the first interval's identity and the indices of identity changes as JSON. The digest of a window capture (`python tools/trace_digest.py aps5-trace-<commit>-<pid>.json.gz`) gives the window's `device_allocations` in one `Allocations / frees` line. For an automatic search between known-good and known-bad commits, see [`tools/performance_bisect.py`](PERFORMANCE_BISECT.md).
 
 With `APS5_TRACE_SUMMARY_EVERY` set, the recorder writes a timestamp pair per batch for the whole run and every `PerformanceTimer` scope adds its time to the thread's totals, two clock reads per scope. A thread's totals are read while it runs, so a scope that straddles an interval boundary is counted in one interval or the other.
 
@@ -501,6 +624,14 @@ On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build 
 ## Build inspection tools
 
 - `tools/compile_database_inventory.py <database>` groups the raw records of a saved compilation database without invoking a compiler or build tool.
+  With `--ninja-log <log>`, use the compilation database and `.ninja_log` from the same build directory. The report
+  adds the latest recorded duration to each matched compile output, counts records without an `output` field, and
+  lists log outputs absent from the database. The sum counts each matched output once and measures cumulative
+  compile work. Compiles can overlap and a log can span multiple invocations. Relative log paths use the common
+  directory of the compile commands. Use `--ninja-build-dir <original-build-directory>` when that differs from the
+  original Ninja working directory. For copied artifacts, pass the original path recorded on the build host,
+  even if it does not exist locally. Supplying the local download directory can prevent matching relative log paths
+  to compilation outputs.
 
 ## Test selection tools
 
@@ -510,13 +641,37 @@ On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build 
 ## Checker scripts
 
 - `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
+  Run `python3 tools/check_test_registration.py --scripts` after changing Python test registration. It checks for
+  test scripts omitted from CTest or workflows and test classes omitted from explicitly selected suites.
+  Run it in a Git checkout. No build directory is needed. With `--json`, `unregistered` lists omitted scripts
+  and `unselected` maps affected scripts to omitted classes. Either result causes exit status 1.
 - `tools/check_skips.py <junit> [--job linux|windows] [--require-tests]` fails when a test is skipped for a reason the job's device is not expected to hit.
   Use `--list` to inspect reported skip reasons without applying the job's policy. Use `--json` for policy decisions
-  and the list of unexpected skips in machine-readable form.
+  and the list of unexpected skips in machine-readable form. Add `--require-tests` for CI jobs expected to run
+  tests so an empty JUnit report fails. Invalid input exits with 2. In the policy modes, an unexpected skip
+  exits with 1.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
+  Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
+  with both the `before` and `after` records.
+  The comparison includes recognized architecture-dependent type-size and TRY_COMPILE records even when seed
+  generation omits those records from the same cache.
+- `tools/check_configure_seed.py <cache> <seed>` checks an unfiltered configure seed against the cache that
+  produced it. It compares the generated UTF-8 bytes, so a BOM or CRLF line endings count as a stale seed.
+  Exit status 0 means the bytes match, 1 means the seed is stale or missing, and 2 means the inputs could
+  not be processed. The checker does not update the seed.
+
+- `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
+  `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
+  1 means at least one unexpected failure, and 2 means the input or output could not be processed.
+  With `--known FILE`, repeat `--sanitizer` for each sanitizer used by the build, such as `--sanitizer address --sanitizer undefined`.
+  A known-failure row applies when it names at least one of the selected sanitizers. In JSON, `known_not_run`
+  lists selected known tests absent from the JUnit file. A recorded `notrun` result without a CTest skip reason
+  is an unexpected failure, even for a listed test.
 
 ## Public-header archives
 
 `python3 tools/package_release.py --platform headers --version v1 --output dist` packages the public headers, their project includes and `LICENSE` without a build directory. To reproduce the ZIP and TAR.GZ archives with the same Python and zlib versions, set [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/) to the same ASCII decimal integer from `0` through `4294967295`. Invalid values fail before staging or replacing outputs. Without the variable, archive metadata keeps its existing behavior.
 
 With the variable set, archive members have mode `0644`, TAR ownership is zero with empty owner names, and TAR and gzip timestamps use the selected epoch. ZIP timestamps use UTC, round down to two-second precision and clamp dates before 1980 to 1980-01-01. The gzip header omits the original filename. Source bytes, permissions and modification times remain unchanged. This controls header archive metadata; it does not establish reproducible native binaries or identical compressed bytes across Python or zlib versions.
+
+Native and web archives also honor `SOURCE_DATE_EPOCH`. Archived files use mode `0644` plus the executable bits from their source files. Generated files such as the web ZIP's `web-release.json` also get the selected timestamp, subject to ZIP's date limits and precision. Use the same built inputs for archive comparisons.

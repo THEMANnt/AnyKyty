@@ -417,6 +417,9 @@ class CheckCompileModeTests(unittest.TestCase):
                 control = subprocess.run(arguments, cwd=build, capture_output=True, text=True, check=False)
                 self.assertEqual(control.returncode, 0, control.stderr)
                 result = self.run_tool(root, build, source, arguments, field)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                arguments[1] = "-funknown-compilation-dir"
+                result = self.run_tool(root, build, source, arguments, field)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("unknown operand count", result.stderr)
 
