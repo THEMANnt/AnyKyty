@@ -1,4 +1,4 @@
-add_library(libScePosixForWebKit SHARED EXCLUDE_FROM_ALL Export.cpp Resolver.cpp Filesystem.cpp TemporaryFile.cpp Wrap.cpp RecordLock.cpp FileTree.cpp)
+add_library(libScePosixForWebKit SHARED EXCLUDE_FROM_ALL Export.cpp Resolver.cpp Filesystem.cpp TemporaryFile.cpp Wrap.cpp Alarm.cpp FileTree.cpp RecordLock.cpp FileWalk.cpp)
 target_include_directories(libScePosixForWebKit PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libScePosixForWebKit PRIVATE libSceNet libkernel_sys libSceLibcInternal)
 target_sources(libScePosixForWebKit PRIVATE Times.cpp)
@@ -62,6 +62,7 @@ if(BUILD_TESTING)
         set_tests_properties(guest_resolver_access PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePosixForWebKit>")
     endif()
+
 endif()
 
 if(BUILD_TESTING)
@@ -110,6 +111,7 @@ if(BUILD_TESTING)
     target_link_libraries(guest_posix_times_tests PRIVATE libScePosixForWebKit libc)
     configure_windows_unwind(guest_posix_times_tests)
     add_test(NAME guest_posix_times COMMAND guest_posix_times_tests)
+    set_tests_properties(guest_posix_times PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_posix_times PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePosixForWebKit>")
@@ -197,3 +199,7 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libScePosixForWebKit PRIVATE UserDatabase.cpp)
+target_sources(libScePosixForWebKit PRIVATE HostError.cpp)
+
+if(BUILD_TESTING)
+endif()
