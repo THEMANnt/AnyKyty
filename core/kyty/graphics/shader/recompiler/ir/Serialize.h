@@ -289,8 +289,9 @@ void Io(Stream& io, Object& object) {
 }
 KYTY_IO_FIELDS(TablePlan::Operand, a, b)
 KYTY_IO_FIELDS(TablePlan::Slot, a, b, c, d, e, f)
+KYTY_IO_FIELDS(TablePlan::EvalOp, a, b, c, d, e, f, g)
 KYTY_IO_FIELDS(TablePlan::Descriptor, a, b)
-KYTY_IO_FIELDS(TablePlan, a, b, c, d, e, f, g, h)
+KYTY_IO_FIELDS(TablePlan, a, b, c, d, e, f, g, h, i)
 KYTY_IO_FIELDS(BdaReadWord, a, b)
 KYTY_IO_FIELDS(BdaReadSpan, a, b, c, d, e)
 KYTY_IO_FIELDS(BdaReadPlan, a, b)

@@ -1,7 +1,10 @@
 #include "graphics/shader/recompiler/ir/passes/TableMode.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -50,6 +53,241 @@ std::optional<TablePlan::Operand> TableOperand(Value value, size_t slots) {
 	return TablePlan::Operand {Kind::Slot, slot.U32()};
 }
 
+class EvalBuilder {
+public:
+	using Operand = TablePlan::Operand;
+	using Kind    = Operand::Kind;
+	using EvalOp  = TablePlan::EvalOp;
+	using Opcode  = EvalOp::Opcode;
+	using Pair64  = std::pair<Operand, Operand>;
+
+	EvalBuilder(const Program& program, TablePlan& plan): m_program(program), m_plan(plan) {}
+
+	std::optional<Operand> Eval32(Value value) {
+		value = value.Resolve();
+		if (value.IsImmediate()) {
+			if (value.GetType() == Type::U32) return Operand {Kind::Immediate, value.U32()};
+			if (value.GetType() == Type::U1) return Operand {Kind::Immediate, value.U1() ? 1u : 0u};
+			return std::nullopt;
+		}
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return std::nullopt;
+		if (const auto it = m_memo32.find(inst); it != m_memo32.end()) return it->second;
+		if (m_active.size() > 256 || std::ranges::find(m_active, inst) != m_active.end()) return std::nullopt;
+		m_active.push_back(inst);
+		const auto pop = [&] { m_active.pop_back(); };
+		const auto result = EvalInst32(*inst);
+		pop();
+		if (result) m_memo32.emplace(inst, *result);
+		return result;
+	}
+
+	std::optional<Pair64> Eval64(Value value) {
+		value = value.Resolve();
+		if (value.IsImmediate()) {
+			if (value.GetType() != Type::U64) return std::nullopt;
+			const auto raw = value.U64();
+			return Pair64 {Operand {Kind::Immediate, static_cast<uint32_t>(raw)},
+			               Operand {Kind::Immediate, static_cast<uint32_t>(raw >> 32u)}};
+		}
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return std::nullopt;
+		if (const auto it = m_memo64.find(inst); it != m_memo64.end()) return it->second;
+		if (m_active.size() > 256 || std::ranges::find(m_active, inst) != m_active.end()) return std::nullopt;
+		m_active.push_back(inst);
+		const auto result = EvalInst64(*inst);
+		m_active.pop_back();
+		if (result) m_memo64.emplace(inst, *result);
+		return result;
+	}
+
+private:
+	Operand Emit(const EvalOp& op) {
+		const auto index = static_cast<uint32_t>(m_plan.eval_ops.size());
+		m_plan.eval_ops.push_back(op);
+		return Operand {Kind::Eval, index};
+	}
+
+	std::optional<Operand> EmitUnary(Opcode opcode, Value a) {
+		const auto oa = Eval32(a);
+		if (!oa) return std::nullopt;
+		return Emit({.opcode = opcode, .a = *oa});
+	}
+
+	std::optional<Operand> EmitBinary(Opcode opcode, Value a, Value b) {
+		const auto oa = Eval32(a), ob = Eval32(b);
+		if (!oa || !ob) return std::nullopt;
+		return Emit({.opcode = opcode, .a = *oa, .b = *ob});
+	}
+
+	std::optional<Operand> EmitTernary(Opcode opcode, Value a, Value b, Value c) {
+		const auto oa = Eval32(a), ob = Eval32(b), oc = Eval32(c);
+		if (!oa || !ob || !oc) return std::nullopt;
+		return Emit({.opcode = opcode, .a = *oa, .b = *ob, .c = *oc});
+	}
+
+	std::optional<Operand> EmitQuaternary(Opcode opcode, Value a, Value b, Value c, Value d) {
+		const auto oa = Eval32(a), ob = Eval32(b), oc = Eval32(c), od = Eval32(d);
+		if (!oa || !ob || !oc || !od) return std::nullopt;
+		return Emit({.opcode = opcode, .a = *oa, .b = *ob, .c = *oc, .d = *od});
+	}
+
+	std::optional<Operand> EvalPhi32(const Inst& phi) {
+		std::optional<Operand>   common;
+		std::vector<const Inst*> pending {&phi}, seen;
+		while (!pending.empty()) {
+			const auto* current = pending.back();
+			pending.pop_back();
+			if (std::ranges::find(seen, current) != seen.end()) continue;
+			seen.push_back(current);
+			if (seen.size() > 256) return std::nullopt;
+			for (size_t i = 0; i < current->NumArgs(); ++i) {
+				const auto incoming = current->Arg(i).Resolve();
+				if (const auto* source = incoming.TryInstruction();
+				    source != nullptr && source->GetOpcode() == ValueOpcode::Phi) {
+					pending.push_back(source);
+					continue;
+				}
+				const auto operand = Eval32(incoming);
+				if (!operand || (common && !(*common == *operand))) return std::nullopt;
+				common = operand;
+			}
+		}
+		return common;
+	}
+
+	std::optional<Operand> EvalInst32(const Inst& inst) {
+		switch (inst.GetOpcode()) {
+			case ValueOpcode::Phi: return EvalPhi32(inst);
+			case ValueOpcode::GetUserData:
+				if (inst.Arg(0).GetType() != Type::ScalarReg) return std::nullopt;
+				return Operand {Kind::UserData, static_cast<uint32_t>(RegIndex(inst.Arg(0).ScalarRegister()))};
+			case ValueOpcode::ReadConst: {
+				const auto slot = inst.Arg(1).Resolve();
+				if (!slot.IsImmediate() || slot.GetType() != Type::U32 || slot.U32() >= m_program.srt_reads.size())
+					return std::nullopt;
+				return Operand {Kind::Slot, slot.U32()};
+			}
+			case ValueOpcode::LoadAddressU32: {
+				if (inst.NumArgs() != 4 || inst.Flags<MemoryFlags>().index >= m_program.memory_info.size())
+					return std::nullopt;
+				const auto& memory    = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+				const auto  offset_hi = inst.Arg(2).Resolve();
+				const auto  active    = inst.Arg(3).Resolve();
+				const auto* handle    = inst.Arg(0).Resolve().TryInstruction();
+				if (memory.kind != ResourceKind::ScalarAddress || memory.address_is_full || !offset_hi.IsImmediate() ||
+				    offset_hi.GetType() != Type::U32 || offset_hi.U32() != 0 || !active.IsImmediate() || !active.U1() ||
+				    handle == nullptr || handle->GetOpcode() != ValueOpcode::GetAddressResource ||
+				    handle->NumArgs() != 2)
+					return std::nullopt;
+				const auto low = Eval32(handle->Arg(0)), high = Eval32(handle->Arg(1)), offset = Eval32(inst.Arg(1));
+				if (!low || !high || !offset) return std::nullopt;
+				return Emit({.opcode    = Opcode::LoadAddressU32,
+				             .a         = *low,
+				             .b         = *high,
+				             .c         = *offset,
+				             .immediate = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(memory.offset)) & ~3u)});
+			}
+			case ValueOpcode::ReadConstBuffer: {
+				if (inst.NumArgs() != 2 || inst.Flags<MemoryFlags>().index >= m_program.memory_info.size())
+					return std::nullopt;
+				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+				const auto* handle = inst.Arg(0).Resolve().TryInstruction();
+				const auto  offset = inst.Arg(1).Resolve();
+				if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetBufferResource ||
+				    handle->NumArgs() != 4 || static_cast<int32_t>(memory.offset) < 0 || !offset.IsImmediate() ||
+				    offset.GetType() != Type::U32)
+					return std::nullopt;
+				const auto bytes = uint64_t {memory.offset & ~3u} + (offset.U32() & ~3u);
+				if (bytes > INT32_MAX) return std::nullopt;
+				const auto low = Eval32(handle->Arg(0)), high = Eval32(handle->Arg(1)),
+				           records = Eval32(handle->Arg(2));
+				if (!low || !high || !records) return std::nullopt;
+				return Emit({.opcode    = Opcode::ReadConstBuffer,
+				             .a         = *low,
+				             .b         = *high,
+				             .c         = *records,
+				             .immediate = static_cast<int32_t>(bytes),
+				             .bounded   = true});
+			}
+			case ValueOpcode::CompositeExtractU64: {
+				const auto index = inst.Arg(1).Resolve();
+				if (!index.IsImmediate() || index.GetType() != Type::U32 || index.U32() >= 2) return std::nullopt;
+				const auto pair = Eval64(inst.Arg(0));
+				if (!pair) return std::nullopt;
+				return index.U32() == 0 ? pair->first : pair->second;
+			}
+			case ValueOpcode::BitwiseNot32: return EmitUnary(Opcode::BitwiseNot32, inst.Arg(0));
+			case ValueOpcode::IAdd32: return EmitBinary(Opcode::IAdd32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::ISub32: return EmitBinary(Opcode::ISub32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::BitwiseAnd32: return EmitBinary(Opcode::BitwiseAnd32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::BitwiseOr32: return EmitBinary(Opcode::BitwiseOr32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::BitwiseXor32: return EmitBinary(Opcode::BitwiseXor32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::ShiftLeftLogical32:
+				return EmitBinary(Opcode::ShiftLeftLogical32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::ShiftRightLogical32:
+				return EmitBinary(Opcode::ShiftRightLogical32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::ShiftRightArithmetic32:
+				return EmitBinary(Opcode::ShiftRightArithmetic32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::UMin32: return EmitBinary(Opcode::UMin32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::UMax32: return EmitBinary(Opcode::UMax32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::IEqual32: return EmitBinary(Opcode::IEqual32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::INotEqual32: return EmitBinary(Opcode::INotEqual32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::ULessThan32: return EmitBinary(Opcode::ULessThan32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::SLessThan32: return EmitBinary(Opcode::SLessThan32, inst.Arg(0), inst.Arg(1));
+			case ValueOpcode::BitFieldUExtract:
+				return EmitTernary(Opcode::BitFieldUExtract, inst.Arg(0), inst.Arg(1), inst.Arg(2));
+			case ValueOpcode::SelectU1:
+			case ValueOpcode::SelectU32:
+				return EmitTernary(Opcode::SelectU32, inst.Arg(0), inst.Arg(1), inst.Arg(2));
+			case ValueOpcode::BitFieldInsert:
+				return EmitQuaternary(Opcode::BitFieldInsert, inst.Arg(0), inst.Arg(1), inst.Arg(2), inst.Arg(3));
+			default: return std::nullopt;
+		}
+	}
+
+	std::optional<Pair64> EvalInst64(const Inst& inst) {
+		switch (inst.GetOpcode()) {
+			case ValueOpcode::GetShaderBase:
+				return Pair64 {Operand {Kind::ShaderBaseLow, 0}, Operand {Kind::ShaderBaseHigh, 0}};
+			case ValueOpcode::CompositeConstructU64: {
+				const auto lo = Eval32(inst.Arg(0)), hi = Eval32(inst.Arg(1));
+				if (!lo || !hi) return std::nullopt;
+				return Pair64 {*lo, *hi};
+			}
+			case ValueOpcode::BitwiseAnd64: {
+				const auto a = Eval64(inst.Arg(0)), b = Eval64(inst.Arg(1));
+				if (!a || !b) return std::nullopt;
+				return Pair64 {Emit({.opcode = Opcode::BitwiseAnd32, .a = a->first, .b = b->first}),
+				               Emit({.opcode = Opcode::BitwiseAnd32, .a = a->second, .b = b->second})};
+			}
+			case ValueOpcode::IAdd64: {
+				const auto a = Eval64(inst.Arg(0)), b = Eval64(inst.Arg(1));
+				if (!a || !b) return std::nullopt;
+				const auto lo     = Emit({.opcode = Opcode::IAdd32, .a = a->first, .b = b->first});
+				const auto carry  = Emit({.opcode = Opcode::ULessThan32, .a = lo, .b = a->first});
+				const auto hi_sum = Emit({.opcode = Opcode::IAdd32, .a = a->second, .b = b->second});
+				const auto hi     = Emit({.opcode = Opcode::IAdd32, .a = hi_sum, .b = carry});
+				return Pair64 {lo, hi};
+			}
+			case ValueOpcode::ShiftRightLogical64: {
+				const auto a = Eval64(inst.Arg(0));
+				const auto s = Eval32(inst.Arg(1));
+				if (!a || !s) return std::nullopt;
+				return Pair64 {Emit({.opcode = Opcode::ShiftRightLogical64Lo, .a = a->first, .b = a->second, .c = *s}),
+				               Emit({.opcode = Opcode::ShiftRightLogical64Hi, .a = a->second, .b = *s})};
+			}
+			default: return std::nullopt;
+		}
+	}
+
+	const Program&                                  m_program;
+	TablePlan&                                      m_plan;
+	std::unordered_map<const Inst*, Operand>        m_memo32;
+	std::unordered_map<const Inst*, Pair64>         m_memo64;
+	std::vector<const Inst*>                        m_active;
+};
+
 }
 
 bool EnterTableMode(Program& program, std::string& reason) {
@@ -96,12 +334,13 @@ bool EnterTableMode(Program& program, std::string& reason) {
 		plan.slots.push_back({*low, *high, *offset,
 		                      static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(memory.offset)) & ~3u)});
 	}
-	const auto words_of = [&](uint32_t source_index, uint32_t count, auto& words) {
+	EvalBuilder eval_builder(program, plan);
+	const auto  words_of = [&](uint32_t source_index, uint32_t count, auto& words) {
 		if (source_index >= program.descriptor_sources.size()) return false;
 		const auto& source = program.descriptor_sources[source_index];
 		if (source.dword_count != count || source.indirect_descriptor) return false;
 		for (uint32_t i = 0; i < count; ++i) {
-			const auto word = TableOperand(source.dwords[i], program.srt_reads.size());
+			const auto word = eval_builder.Eval32(source.dwords[i]);
 			if (!word) return false;
 			words[i] = *word;
 		}
@@ -158,6 +397,8 @@ bool EnterTableMode(Program& program, std::string& reason) {
 	for (const auto* descriptors: {&plan.images, &plan.samplers})
 		for (const auto& descriptor: *descriptors)
 			for (uint32_t i = 0; i < descriptor.count; ++i) mark(plan.cpu, descriptor.words[i]);
+	for (const auto& op: plan.eval_ops)
+		for (const auto* operand: {&op.a, &op.b, &op.c, &op.d}) mark(plan.cpu, *operand);
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::ReadConst) continue;

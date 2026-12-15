@@ -2399,10 +2399,6 @@ EmitterState::LiveFormat LiveFormatFieldsForBinding(EmitterState& state, uint32_
 	return live;
 }
 
-EmitterState::LiveFormat LiveFormatFields(EmitterState& state, const IR::MemoryInfo& mem) {
-	return LiveFormatFieldsForBinding(state, state.program.info.buffers[mem.resource].descriptor_index);
-}
-
 struct LiveStoreFields {
 	std::array<uint32_t, 4> kind {};
 	std::array<uint32_t, 4> size {};
@@ -2436,6 +2432,13 @@ uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	const auto u32   = TypeU32(state);
 	const auto b     = TypeBool(state);
 	const auto binding = state.program.info.buffers[mem.resource].descriptor_index;
+	if (binding < state.live_formats.size() && state.live_formats[binding].format != 0u &&
+	    state.live_format_table != 0u && state.live_formats[binding].entry[0] == 0u) {
+		state.builder.InFunctionPrologue([&] {
+			PopulateLiveFormatOutputs(state, binding, state.live_formats[binding], 4u);
+			return 0u;
+		});
+	}
 	auto       live  = binding < state.live_formats.size() && state.live_formats[binding].format != 0u
 	                       ? state.live_formats[binding]
 	                       : LiveFormatFieldsForBinding(state, binding);
@@ -2672,6 +2675,8 @@ uint32_t PackLiveFormatBinding(
 		}
 		if (state.live_formats[b].format == 0u) {
 			state.live_formats[b] = LiveFormatFieldsForBinding(state, b, shape.is_store ? 0u : 4u);
+		} else if (!shape.is_store && state.live_format_table != 0u && state.live_formats[b].entry[0] == 0u) {
+			PopulateLiveFormatOutputs(state, b, state.live_formats[b], 4u);
 		}
 		auto&       live   = state.live_formats[b];
 		const auto& bounds = state.memory_bounds[b];

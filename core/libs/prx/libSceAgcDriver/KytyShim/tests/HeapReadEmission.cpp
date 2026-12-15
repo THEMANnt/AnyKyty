@@ -2073,6 +2073,99 @@ void CheckForwardingDoesNotMergeMutableHelperCalls() {
 	}
 }
 
+void CheckLiveFormattedOutliningStoreBeforeLoadSameBinding() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0xe01c1000u, 0x80000201u,
+	    0xe01c1010u, 0x80000601u,
+	    0xbf8c0000u,
+	    0xe00c1020u, 0x80000a01u,
+	    0xe00c1030u, 0x80000e01u,
+	    0xe0101040u, 0x80001201u,
+	    0xbf8c0000u,
+	    0xe01c1050u, 0x80010a01u,
+	    0xe01c1060u, 0x80010e01u,
+	    0xe01c1070u, 0x80011201u,
+	    0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a3u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted store before load same binding: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted store before load same binding: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted store before load same binding: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   load_helper  = 0;
+	std::vector<uint32_t> store_helpers;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
+		const auto name = ReadSpirvString(inst.words.subspan(2u));
+		if (name.starts_with("load_live_formatted_")) load_helper = inst.words[1];
+		if (name.starts_with("store_live_formatted_")) store_helpers.push_back(inst.words[1]);
+	}
+	Check(load_helper != 0u, "live formatted store before load same binding: emits shared load helper");
+	Check(!store_helpers.empty(), "live formatted store before load same binding: emits shared store helper");
+	size_t load_calls  = 0;
+	std::map<uint32_t, size_t> store_calls_by_helper;
+	bool   zero_id     = false;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 4u) {
+			if (inst.words[3] == load_helper) ++load_calls;
+			if (std::ranges::find(store_helpers, inst.words[3]) != store_helpers.end()) {
+				++store_calls_by_helper[inst.words[3]];
+			}
+			for (size_t w = 3u; w < inst.words.size(); ++w) {
+				if (inst.words[w] == 0u) zero_id = true;
+			}
+		}
+		if (inst.op == spv::OpCompositeConstruct && inst.words.size() >= 4u) {
+			for (size_t w = 3u; w < inst.words.size(); ++w) {
+				if (inst.words[w] == 0u) zero_id = true;
+			}
+		}
+	}
+	const bool has_two_store_calls = std::ranges::any_of(
+	    store_calls_by_helper, [](const auto& entry) { return entry.second == 2u; });
+	Check(has_two_store_calls, "live formatted store before load same binding: calls store helper 2 times");
+	Check(load_calls == 2u, "live formatted store before load same binding: calls load helper 2 times");
+	Check(!zero_id, "live formatted store before load same binding: no 0u operand IDs");
+	std::printf("%s: live formatted store before load same binding: store_helpers=%zu load_calls=%zu words=%zu\n",
+	            g_name, store_helpers.size(), load_calls, compiled.spirv.size());
+}
+
 }
 
 int main() {
@@ -2101,6 +2194,7 @@ int main() {
 		CheckLiveFormattedOutliningWaveSplitWithLds();
 		CheckDirectImageNoCoordHoist();
 		CheckForwardingDoesNotMergeMutableHelperCalls();
+		CheckLiveFormattedOutliningStoreBeforeLoadSameBinding();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

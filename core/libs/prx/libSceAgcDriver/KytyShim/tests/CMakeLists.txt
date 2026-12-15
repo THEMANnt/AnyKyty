@@ -36,6 +36,17 @@ add_test(NAME kyty_shim_half_fallback COMMAND kyty_shim_half_fallback_tests)
 set_tests_properties(kyty_shim_half_fallback PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_half_fallback: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_table_dynamic_vfetch_ir_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableDynamicVfetchIr.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_table_dynamic_vfetch_ir_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_table_dynamic_vfetch_ir_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_table_dynamic_vfetch_ir_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_table_dynamic_vfetch_ir_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_table_dynamic_vfetch_ir COMMAND kyty_shim_table_dynamic_vfetch_ir_tests)
+set_tests_properties(kyty_shim_table_dynamic_vfetch_ir PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_dynamic_vfetch_ir: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_thin_execute_tests ${CMAKE_CURRENT_SOURCE_DIR}/ThinExecute.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_thin_execute_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_thin_execute_tests)
@@ -1698,6 +1709,21 @@ set_tests_properties(kyty_shim_table_generic_specialization PROPERTIES TIMEOUT 3
         PASS_REGULAR_EXPRESSION "kyty_shim_table_generic_specialization: ok")
 if(WIN32)
     set_property(TEST kyty_shim_table_generic_specialization APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
+add_test_executable(kyty_shim_table_dynamic_vfetch_draw_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableDynamicVfetchDraw.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_table_dynamic_vfetch_draw_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_table_dynamic_vfetch_draw_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_table_dynamic_vfetch_draw_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_table_dynamic_vfetch_draw_tests)
+add_dependencies(kyty_shim_table_dynamic_vfetch_draw_tests agc_frame_replay)
+add_test(NAME kyty_shim_table_dynamic_vfetch_draw COMMAND kyty_shim_table_dynamic_vfetch_draw_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_table_dynamic_vfetch_draw PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_dynamic_vfetch_draw: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_table_dynamic_vfetch_draw APPEND PROPERTY
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 

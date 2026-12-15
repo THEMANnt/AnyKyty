@@ -985,7 +985,7 @@ struct ResourceBlock {
 
 struct TablePlan {
 	struct Operand {
-		enum class Kind : uint8_t { Immediate, UserData, Slot, ShaderBaseLow, ShaderBaseHigh };
+		enum class Kind : uint8_t { Immediate, UserData, Slot, ShaderBaseLow, ShaderBaseHigh, Eval };
 		Kind     kind  = Kind::Immediate;
 		uint32_t value = 0;
 		bool     operator==(const Operand&) const = default;
@@ -996,6 +996,37 @@ struct TablePlan {
 		Operand records;
 		bool    bounded = false;
 		bool    operator==(const Slot&) const = default;
+	};
+	struct EvalOp {
+		enum class Opcode : uint8_t {
+			LoadAddressU32,
+			ReadConstBuffer,
+			IAdd32,
+			ISub32,
+			BitwiseAnd32,
+			BitwiseOr32,
+			BitwiseXor32,
+			BitwiseNot32,
+			ShiftLeftLogical32,
+			ShiftRightLogical32,
+			ShiftRightArithmetic32,
+			BitFieldUExtract,
+			BitFieldInsert,
+			UMin32,
+			UMax32,
+			IEqual32,
+			INotEqual32,
+			ULessThan32,
+			SLessThan32,
+			SelectU32,
+			ShiftRightLogical64Lo,
+			ShiftRightLogical64Hi,
+		};
+		Opcode  opcode = Opcode::IAdd32;
+		Operand a {}, b {}, c {}, d {};
+		int32_t immediate = 0;
+		bool    bounded   = false;
+		bool    operator==(const EvalOp&) const = default;
 	};
 	struct Descriptor {
 		std::array<Operand, 8> words {};
@@ -1008,12 +1039,58 @@ struct TablePlan {
 	std::vector<uint8_t>                gpu, cpu;
 	bool global_memory = false;
 	uint32_t runtime_formats = 0;
+	std::vector<EvalOp>                 eval_ops;
 
 	static constexpr uint32_t BufferDwords = 5;
 	[[nodiscard]] uint32_t BufferDword(size_t buffer) const {
 		return static_cast<uint32_t>(slots.size() + BufferDwords * buffer);
 	}
 	[[nodiscard]] uint32_t BlockDwords() const { return BufferDword(buffers.size()); }
+	[[nodiscard]] static constexpr uint32_t EvalAlu(EvalOp::Opcode opcode, uint32_t a, uint32_t b, uint32_t c,
+	                                                  uint32_t d) {
+		using Op = EvalOp::Opcode;
+		switch (opcode) {
+			case Op::IAdd32: return a + b;
+			case Op::ISub32: return a - b;
+			case Op::BitwiseAnd32: return a & b;
+			case Op::BitwiseOr32: return a | b;
+			case Op::BitwiseXor32: return a ^ b;
+			case Op::BitwiseNot32: return ~a;
+			case Op::ShiftLeftLogical32: return a << (b & 31u);
+			case Op::ShiftRightLogical32: return a >> (b & 31u);
+			case Op::ShiftRightArithmetic32: return static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u));
+			case Op::BitFieldUExtract: {
+				if (c == 0u || b >= 32u) return 0u;
+				const uint32_t width = c >= 32u - b ? 32u - b : c;
+				const uint32_t mask  = width == 32u ? 0xffffffffu : ((1u << width) - 1u);
+				return (a >> b) & mask;
+			}
+			case Op::BitFieldInsert: {
+				if (d == 0u || c >= 32u) return a;
+				const uint32_t width = d >= 32u - c ? 32u - c : d;
+				const uint32_t mask  = (width == 32u ? 0xffffffffu : ((1u << width) - 1u)) << c;
+				return (a & ~mask) | ((b << c) & mask);
+			}
+			case Op::UMin32: return a < b ? a : b;
+			case Op::UMax32: return a > b ? a : b;
+			case Op::IEqual32: return a == b ? 1u : 0u;
+			case Op::INotEqual32: return a != b ? 1u : 0u;
+			case Op::ULessThan32: return a < b ? 1u : 0u;
+			case Op::SLessThan32: return static_cast<int32_t>(a) < static_cast<int32_t>(b) ? 1u : 0u;
+			case Op::SelectU32: return a != 0u ? b : c;
+			case Op::ShiftRightLogical64Lo: {
+				const uint32_t shift = c & 63u;
+				if (shift == 0u) return a;
+				if (shift < 32u) return (a >> shift) | (b << (32u - shift));
+				return b >> (shift - 32u);
+			}
+			case Op::ShiftRightLogical64Hi: {
+				const uint32_t shift = b & 63u;
+				return shift < 32u ? (a >> shift) : 0u;
+			}
+			default: return 0u;
+		}
+	}
 	bool                   operator==(const TablePlan&) const = default;
 };
 
