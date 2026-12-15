@@ -1757,6 +1757,16 @@ void RenderContext::PrepareHackMarks() {
 	m_hack_marks_pending = true;
 }
 
+void RenderContext::ProcessIndirectWrites() {
+	if (m_indirect_write_tables.TakePendingWrites()) {
+		if (!m_command_scheduler.Recording()) m_command_scheduler.BeginCommand();
+		m_buffer_cache.ProcessWriteBuffer([this](std::span<const uint64_t> pages) {
+			m_indirect_write_tables.NoteWrites(pages);
+		});
+		m_command_scheduler.DeferOperation([this] { m_buffer_cache.EndIndirectWrites(); });
+	}
+}
+
 void RenderContext::RunGarbageCollector() {
 	m_frame_number++;
 	m_pipeline_cache.LogPipelineUse();
@@ -1785,12 +1795,7 @@ void RenderContext::RunGarbageCollector() {
 		m_use_scan_countdown = BufferCache::USE_SCAN_PERIOD;
 		m_buffer_cache.ProcessUseBuffer();
 	}
-	if (m_indirect_write_tables.TakePendingWrites()) {
-		m_buffer_cache.ProcessWriteBuffer([this](std::span<const uint64_t> pages) {
-			m_indirect_write_tables.NoteWrites(pages);
-		});
-		m_command_scheduler.DeferOperation([this] { m_buffer_cache.EndIndirectWrites(); });
-	}
+	ProcessIndirectWrites();
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
 	RunUrgentCommandsWhileWaiting();
