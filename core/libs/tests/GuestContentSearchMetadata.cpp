@@ -81,7 +81,7 @@ int main() {
 
     constexpr std::uint32_t ProtectionNoAccess = 0x01;
     constexpr std::uint32_t ProtectionReadWrite = 0x04;
-    constexpr std::size_t PageBytes = 0x1000;
+    constexpr std::size_t PageBytes = 0x4000;
     auto* unreadable = static_cast<char*>(GuestArena::GuestArenaAllocate_nid_postfix(PageBytes, PageBytes));
     Require(unreadable != nullptr);
     GuestArena::GuestArenaCommit_nid_postfix(unreadable, PageBytes, ProtectionReadWrite, PageBytes);
