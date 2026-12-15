@@ -351,7 +351,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
                MirrorWindow mirror)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal), m_cpu_address(cpu_address),
       m_handle_offset(cpu_address - mirror.base), m_device_address(mirror.address), m_buffer(mirror.buffer), m_size(size),
-      m_mirror(mirror.mirror), m_window(true) {
+      m_mirror(mirror.mirror), m_mirror_base(m_mirror != nullptr ? m_mirror->StorageBase(m_buffer) : 0), m_window(true) {
 	EXIT_IF(mirror.buffer == nullptr || size == 0 || mirror.address == 0);
 #if defined(ANYPS5_KYTY)
 	m_device_local = true;
@@ -359,11 +359,16 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 }
 
 uint64_t Buffer::Offset(uint64_t address) const noexcept {
-	return m_mirror != nullptr ? m_mirror->Offset(address) : address - m_cpu_address + m_handle_offset;
+	if (m_mirror == nullptr) return address - m_cpu_address + m_handle_offset;
+	const auto logical = m_mirror->Offset(address);
+	if (logical < m_mirror_base) return UINT64_MAX;
+	const auto offset = logical - m_mirror_base;
+	return HoldsOffsets(offset, 1) ? offset : UINT64_MAX;
 }
 
 uint64_t Buffer::GuestAddress(uint64_t offset) const noexcept {
-	return m_mirror != nullptr ? m_mirror->Address(offset) : m_cpu_address - m_handle_offset + offset;
+	if (m_mirror == nullptr) return m_cpu_address - m_handle_offset + offset;
+	return HoldsOffsets(offset, 1) ? m_mirror->Address(m_mirror_base + offset) : UINT64_MAX;
 }
 
 bool Buffer::IsInBounds(uint64_t address, uint64_t size) const noexcept {

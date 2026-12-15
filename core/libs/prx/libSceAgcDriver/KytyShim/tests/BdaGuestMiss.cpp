@@ -203,7 +203,7 @@ void makeLastWord(const std::filesystem::path& path) {
     writeCapture(path, memory, shaders, words.size());
 }
 
-void makeStoreThenRead(const std::filesystem::path& path) {
+void makeStoreThenRead(const std::filesystem::path& path, bool mirror) {
     Memory memory;
     memory.ranges.push_back({GuestBase, std::vector<std::byte>(8 * Block)});
     writeShader(memory, StoreHeader, StoreCode, StoreThroughDescriptor);
@@ -219,10 +219,13 @@ void makeStoreThenRead(const std::filesystem::path& path) {
     const auto copy = [&](const std::array<std::uint32_t, 4>& to, const std::array<std::uint32_t, 4>& from) {
         appendDispatch(words, CopyCode, 12, {0u, 0u, 0u, 0u, to[0], to[1], to[2], to[3], from[0], from[1], from[2], from[3]});
     };
-    store(AsideCell, 1, 1);
-    copy(scratch, aside);
-    store(AsideCell, BusyGroups, BusyRows);
+    if (!mirror) {
+        store(AsideCell, 1, 1);
+        copy(scratch, aside);
+        store(AsideCell, BusyGroups, BusyRows);
+    }
     store(Table, 1, 1);
+    if (mirror) append(words, 0x58, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
     copy(output, target);
     memory.write(Commands, words.data(), words.size() * sizeof(std::uint32_t));
     memory.write(Table, &Descriptor, sizeof(Descriptor));
@@ -263,15 +266,16 @@ std::vector<std::uint32_t> wordsOf(const std::string& raw) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3) throw std::runtime_error("usage: kyty_shim_bda_guest_miss_tests <agc_frame_replay> <last_word|store_then_read>");
+        if (argc != 3) throw std::runtime_error("usage: kyty_shim_bda_guest_miss_tests <agc_frame_replay> <last_word|store_then_read|mirror_store>");
         const std::filesystem::path tool = argv[1];
         const std::string_view scenario = argv[2];
-        const bool stores = scenario == "store_then_read";
+        const bool mirror = scenario == "mirror_store";
+        const bool stores = mirror || scenario == "store_then_read";
         if (!stores && scenario != "last_word") throw std::runtime_error("unknown scenario");
         const auto root = std::filesystem::temp_directory_path() /
                           ("kyty-bda-guest-miss-" + std::string(scenario) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(root);
-        if (stores) makeStoreThenRead(root / "capture");
+        if (stores) makeStoreThenRead(root / "capture", mirror);
         else makeLastWord(root / "capture");
         const auto log = root / "replay.log";
         const auto dump = root / "output.bin";
@@ -294,8 +298,12 @@ int main(int argc, char** argv) {
             std::cerr << "replay did not complete" << (required ? "" : "; skipping (no usable Vulkan device?)") << '\n' << tail << '\n';
             return required ? 1 : 77;
         }
-        if (text.find("[kyty-host-view] guest memory is not imported") != std::string::npos ||
-            text.find("[kyty-host-view] guest memory 0x") != std::string::npos) {
+        const bool disabled = text.find("[kyty-host-view] guest memory is not imported") != std::string::npos;
+        if (mirror && !disabled && text.find("[kyty-host-view] guest memory " + hex(GuestBase) + " + ") == std::string::npos) {
+            std::cerr << "the device imported the fixture despite the budget cap; skipping mirror coverage\n";
+            return 77;
+        }
+        if (!mirror && (disabled || text.find("[kyty-host-view] guest memory 0x") != std::string::npos)) {
             std::cerr << "the device does not import the guest memory of the fixture" << (required ? "" : "; skipping") << '\n' << tail << '\n';
             return required ? 1 : 77;
         }
@@ -325,7 +333,7 @@ int main(int argc, char** argv) {
                 if (++failures <= 16) std::cerr << "guest word " << hex(Target + offset) << ": " << hex(target[index]) << ", expected " << hex(want) << '\n';
             }
             if (failures != 0) {
-                std::cerr << failures << " wrong guest words after a store by device address into a block that was not bound\n" << tail << '\n';
+                std::cerr << failures << " wrong guest words after a store by device address\n" << tail << '\n';
                 return 1;
             }
         }
