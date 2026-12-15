@@ -57,6 +57,10 @@
 #include <fcntl.h>
 #include <io.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -2116,6 +2120,24 @@ static void CheckGuestModuleImageProtection() {
 }
 #endif
 
+#ifdef __APPLE__
+static std::string MappingPermissions(const void* pointer) {
+    auto address = static_cast<mach_vm_address_t>(reinterpret_cast<std::uintptr_t>(pointer));
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) return {};
+    if (address > reinterpret_cast<std::uintptr_t>(pointer)) return {};
+    std::string permissions = "---p";
+    if ((info.protection & VM_PROT_READ) != 0) permissions[0] = 'r';
+    if ((info.protection & VM_PROT_WRITE) != 0) permissions[1] = 'w';
+    if ((info.protection & VM_PROT_EXECUTE) != 0) permissions[2] = 'x';
+    if (info.shared) permissions[3] = 's';
+    return permissions;
+}
+#endif
+
 static void CheckFixedRemapReprotectsHost() {
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
@@ -2130,7 +2152,7 @@ static void CheckFixedRemapReprotectsHost() {
     Require(static_cast<unsigned char*>(mapped)[0] == 0xAB);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto readonlyPerms = MappingPermissions(mapped);
     Require(readonlyPerms.size() == 4 && readonlyPerms[0] == 'r' && readonlyPerms[1] == '-');
 #endif
@@ -2139,7 +2161,7 @@ static void CheckFixedRemapReprotectsHost() {
     Require(sceKernelVirtualQuery(mapped, 0, &info, sizeof(info)) == 0 && info.protection == 3);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto writablePerms = MappingPermissions(mapped);
     Require(writablePerms.size() == 4 && writablePerms[1] == 'w');
 #endif
@@ -2162,7 +2184,7 @@ static void CheckFixedRemapReprotectsAfterMprotect() {
     Require(sceKernelVirtualQuery(mapped, 0, &info, sizeof(info)) == 0 && info.protection == 3);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto writablePerms = MappingPermissions(mapped);
     Require(writablePerms.size() == 4 && writablePerms[1] == 'w');
 #endif
@@ -2176,7 +2198,7 @@ static void CheckFixedRemapReprotectsAfterMprotect() {
     Require(sceKernelVirtualQuery(mapped, 0, &info, sizeof(info)) == 0 && info.protection == 1);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto readonlyPerms = MappingPermissions(mapped);
     Require(readonlyPerms.size() == 4 && readonlyPerms[0] == 'r' && readonlyPerms[1] == '-');
 #endif
@@ -2209,15 +2231,20 @@ static void CheckUnhintedKernelMappingsLandInTheWindow() {
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 static void CheckUnmappedArenaRangeStaysReserved() {
     constexpr std::size_t page = 0x4000;
     void* address = nullptr;
     Require(sceKernelMapNamedFlexibleMemory(&address, page, 3, 0, "reserved-after-unmap") == 0);
     Require(address != nullptr);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), page) == 0);
+#ifdef __APPLE__
+    auto hostile = static_cast<mach_vm_address_t>(reinterpret_cast<std::uintptr_t>(address));
+    Require(mach_vm_allocate(mach_task_self(), &hostile, page, VM_FLAGS_FIXED) == KERN_NO_SPACE);
+#else
     void* hostile = mmap(address, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     Require(hostile == MAP_FAILED && errno == EEXIST);
+#endif
     void* again = nullptr;
     Require(sceKernelMapNamedFlexibleMemory(&again, page, 3, 0, "reserved-after-unmap-2") == 0);
     Require(again != nullptr);
@@ -5226,7 +5253,7 @@ int main(int argc, char** argv) {
     CheckAliasLeavesResidentRunsUnderAHostWrite();
 #endif
     CheckUnhintedKernelMappingsLandInTheWindow();
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     CheckUnmappedArenaRangeStaysReserved();
 #endif
     CheckArenaPlacesUnhintedMappingsInsideTheWindow();

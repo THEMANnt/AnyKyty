@@ -1,0 +1,5 @@
+# libwebrtc
+
+## change [webrtc::AudioEncoder::EncodedInfo constructor, copy constructor, copy assignment and destructor]
+
+- [webrtc::AudioEncoder::EncodedInfo constructor, copy constructor, copy assignment and destructor](../../../core/libs/prx/libwebrtc/src/AudioEncoderEncodedInfo.cpp) (libwebrtc) - The unnamed fields and assignment remain unverified. Layout and allocation follow a reading of firmware 13.42 (#18830), without a console run. The 0x68-byte leaf starts with 0x18 bytes of [EncodedInfoLeaf](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/api/audio_codecs/audio_encoder.h). Construction preserves bytes 0x18–0x63 and clears byte 0x64. Three pointers at 0x68 track redundant leaves. Guest malloc/free replace the module’s unexamined mspace. Blocks of at least 4096 bytes get 0x27 extra bytes, 32-byte alignment and the raw pointer at -8. Assignment reuses capacity when possible. Invalid objects, unreadable leaves or misordered pointers throw `std::invalid_argument`. A failed write to reused storage can leave a partial copy.
