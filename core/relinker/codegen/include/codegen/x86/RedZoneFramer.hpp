@@ -78,8 +78,21 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     RedZoneFrameReport& report,
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::ProgramHeader>& loadSegments = {},
-    const std::map<std::uint64_t, std::uint64_t>& relativeAddends = {}
+    const std::map<std::uint64_t, std::uint64_t>& relativeAddends = {},
+    const std::vector<Domain::CodeRange>& data = {}
 );
+
+inline std::vector<TrampolineSite> FrameRedZoneFunctions(
+    const std::vector<std::uint8_t>& fileBytes,
+    const std::vector<Domain::ProgramHeader>& codeSegments,
+    const std::vector<RedZoneFunction>& functions,
+    const std::vector<TrampolineSite>& existing,
+    RedZoneFrameReport& report,
+    std::vector<RedZoneDisplacement>& displacements,
+    const std::vector<Domain::CodeRange>& data
+) {
+    return FrameRedZoneFunctions(fileBytes, codeSegments, functions, existing, report, displacements, {}, {}, data);
+}
 
 }
 

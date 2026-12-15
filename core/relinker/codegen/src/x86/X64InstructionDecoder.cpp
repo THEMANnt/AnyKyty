@@ -661,7 +661,7 @@ std::size_t DecodeImpl(const std::uint8_t* data, std::size_t available, DecodedI
     const auto reg = static_cast<std::uint8_t>((modrm >> ModRmRegShift) & ModRmRegMask);
     const auto rm = static_cast<std::uint8_t>(modrm & ModRmRmMask);
 
-    if (!vexPresent && !evexPresent && !twoByteOpcode &&
+    if (!isVector && !twoByteOpcode &&
         (opcode == OneByteTestGrp3Rm8 || opcode == OneByteTestGrp3Rm) &&
         reg <= Grp3RegTestMax) {
         immediateSize = opcode == OneByteTestGrp3Rm8 ? ImmSize8 : operandImmediateSize;
