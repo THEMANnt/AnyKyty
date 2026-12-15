@@ -1,3 +1,4 @@
+import codecs
 import io
 import json
 import sys
@@ -5,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kyty_ab_report
@@ -168,6 +170,31 @@ class KytyAbReportTests(unittest.TestCase):
         self.assertIn("scene: draws per image B/A = 1.010 (same scene)", text)
         self.assertIn("[kyty-write-blocks] (2|2 lines) summary of the last 10 s: 400|300 guest write faults", text)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["per_arm"]["B"]["phases"], 2)
+
+    def test_redirected_log_matches_utf8(self):
+        log = self.folder / "stderr.log"
+        text = log.read_text(encoding="utf-8").replace("\n", "\r\n")
+        expected = self.analyse()
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"),
+                              (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be")):
+            with self.subTest(encoding=encoding):
+                log.write_bytes(bom + text.encode(encoding))
+                self.assertEqual(self.analyse(), expected)
+
+    def test_short_utf32_prefix(self):
+        line = session_lines()[0]
+        data = codecs.BOM_UTF32_LE + line.encode("utf-32-le")
+        stream = io.BufferedReader(io.BytesIO(data), buffer_size=2)
+        with patch.object(Path, "open", return_value=stream):
+            self.assertEqual(kyty_ab_report.read_log(self.folder / "stderr.log"), [line])
+
+    def test_utf8_log_prefix(self):
+        log = self.folder / "stderr.log"
+        line = session_lines()[0]
+        log.write_bytes(codecs.BOM_UTF8 + line.encode("utf-8"))
+        self.assertEqual(kyty_ab_report.read_log(log), [line])
+        log.write_bytes(codecs.BOM_UTF8[:2])
+        self.assertEqual(kyty_ab_report.read_log(log), ["\ufffd"])
 
     def test_log_without_phases(self):
         empty = Path(self.temporary.name) / "empty.log"
