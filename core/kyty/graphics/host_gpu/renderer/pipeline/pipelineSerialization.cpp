@@ -1,7 +1,6 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
-#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/emulatorConfig.h"
@@ -1249,7 +1248,8 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			if (program->second.modules.back().info.bindings.generic_graphics) {
 				m_has_generic_graphics.store(true, std::memory_order_relaxed);
 				const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(program->first.stage);
-				if (RuntimeDescriptorSwitches(program->first.static_state).generic_graphics &&
+				if (std::ranges::find(program->first.static_state, GenericGraphicsKey) !=
+				        program->first.static_state.end() &&
 				    program->second.GenericModule(cursor) != nullptr) {
 					m_generic_graphics_stages.insert({program->first.stage, program->first.hash});
 				}

@@ -69,10 +69,11 @@ struct Formats {
 };
 
 constexpr Formats SeedFormats{20, 4, 0, 20, 4, 77, 16, 77, 16};
-constexpr Formats LiveFormats{11, 2, 2, 69, 8, 29, 4, 71, 8};
+constexpr Formats LiveFormats{62, 8, 0, 62, 8, 64, 8, 64, 8};
 constexpr std::array<std::uint32_t, Vertices> SeedVertex{0x11111111, 0x22222222, 0x33333333};
-constexpr std::array<std::uint16_t, Vertices> LiveVertex{0x1234, 0xbeef, 0x00ff};
-constexpr std::array<std::uint16_t, 4> LivePixel{0x3400, 0xc200, 0x3800, 0xc000};
+constexpr std::array<std::uint32_t, Vertices * 2> LiveVertex{0x12345678u, 0x9abcdef0u, 0x2468ace0u,
+                                                             0x13579bdfu, 0xfedcba98u, 0x76543210u};
+constexpr std::array<float, 4> LivePixel{0.25f, -3.0f, 0.5f, -2.0f};
 
 std::uint32_t low(std::uint64_t address) {
     return static_cast<std::uint32_t>(address >> 8u);
@@ -96,7 +97,7 @@ void append(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::initia
     words.insert(words.end(), payload);
 }
 
-std::vector<std::uint32_t> drawWords(const Formats& formats) {
+std::vector<std::uint32_t> drawWords(const Formats& formats, std::uint32_t color_mask = 0xfu) {
     std::vector<std::uint32_t> words;
     const std::pair<std::uint32_t, std::uint32_t> context[]{
         {0x2d5, 0x2000},
@@ -105,7 +106,7 @@ std::vector<std::uint32_t> drawWords(const Formats& formats) {
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
-        {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x8e, color_mask}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28628},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)},
         {0x3b8, 0x906c000}, {0x1e0, 0},
@@ -181,10 +182,11 @@ void writeShader(std::span<std::byte> memory, std::uint64_t address, std::uint64
     write(memory, code, words);
 }
 
-void makeCapture(const std::filesystem::path& path, const Formats& formats, bool live) {
+void makeCapture(const std::filesystem::path& path, const Formats& formats, bool live,
+                 std::uint32_t color_mask = 0xfu) {
     using AgcDriver::FrameCallKind;
     auto memory = std::vector<std::byte>(GuestBytes);
-    const auto commands = drawWords(formats);
+    const auto commands = drawWords(formats, color_mask);
     writeShader(memory, VertexHeader, VertexCode, 2, VertexWords);
     writeShader(memory, PixelHeader, PixelCode, 1, PixelWords);
     write(memory, Commands, std::span(commands));
@@ -192,7 +194,9 @@ void makeCapture(const std::filesystem::path& path, const Formats& formats, bool
     write(memory, Depth, std::span<const std::uint32_t>(depth));
     if (live) {
         write(memory, VertexIn + formats.vertex_in_offset, std::span(LiveVertex));
-        write(memory, PixelIn, std::span(LivePixel));
+        const std::array<std::uint32_t, 4> pixel{bits(LivePixel[0]), bits(LivePixel[1]), bits(LivePixel[2]),
+                                                 bits(LivePixel[3])};
+        write(memory, PixelIn, std::span(pixel));
     } else {
         write(memory, VertexIn, std::span(SeedVertex));
         const std::array<std::uint32_t, 8> pixel{bits(0.25f), bits(-3.0f), bits(4.0f), bits(1.5f),
@@ -288,7 +292,8 @@ std::string dump(std::uint64_t address, const std::filesystem::path& file) {
 }
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* scenario,
-              const char* phase, const Formats& formats, bool live, bool wait_manifest, std::uint32_t repeat) {
+              const char* phase, const Formats& formats, bool live, bool wait_manifest, std::uint32_t repeat,
+              std::uint32_t color_mask = 0xfu) {
     const auto directory = root / scenario;
     const auto run = directory / phase;
     std::filesystem::create_directories(directory / "app0" / "sce_sys");
@@ -298,7 +303,7 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
         param << "{\"titleId\":\"GPRE00001\",\"appVersion\":\"01.00\"}\n";
         if (!param) throw std::runtime_error("could not write synthetic title metadata");
     }
-    makeCapture(run / "capture", formats, live);
+    makeCapture(run / "capture", formats, live, color_mask);
     const auto log = run / "replay.log";
     const auto frames = run / "frames";
     const auto fp = run / "fp";
@@ -349,9 +354,14 @@ bool seedValues(const Replay& result) {
 }
 
 bool liveValues(const Replay& result) {
-    for (std::uint32_t i = 0; i < Vertices; ++i)
-        if (at<std::uint16_t>(result.vertex, i * 8u) != LiveVertex[Vertices - 1u - i]) return false;
-    return at<std::uint16_t>(result.pixel, 0) == LivePixel[2] && at<std::uint16_t>(result.pixel, 2) == LivePixel[3] &&
+    for (std::uint32_t i = 0; i < Vertices; ++i) {
+        if (at<std::uint32_t>(result.vertex, i * 8u) != LiveVertex[(Vertices - 1u - i) * 2u] ||
+            at<std::uint32_t>(result.vertex, i * 8u + 4u) != LiveVertex[(Vertices - 1u - i) * 2u + 1u]) {
+            return false;
+        }
+    }
+    return at<std::uint32_t>(result.pixel, 0) == bits(LivePixel[2]) &&
+           at<std::uint32_t>(result.pixel, 4) == bits(LivePixel[3]) &&
            untouchedFrom(result.vertex, Vertices * 8u) && untouchedFrom(result.pixel, 8u);
 }
 
@@ -429,7 +439,7 @@ int main(int argc, char** argv) {
 
         const auto control = replay(tool, root, "control", "run", LiveFormats, true, false, 1);
         require(control.completed && liveValues(control),
-                "the control exact replay must copy the 16-bit formatted buffers", control);
+                "the control exact replay must copy the alternate 32-bit formatted buffers", control);
 
         const auto miss = replay(tool, root, "prefer", "generic-miss", LiveFormats, true, true, 30);
         const auto miss_first = miss.log.find(FirstDraw);
@@ -461,6 +471,64 @@ int main(int argc, char** argv) {
                 miss_again);
         require(countOf(miss_again.log, BuildLine, miss_again_first, std::string::npos) == 0,
                 "subsequent replay must not build exact stages", miss_again);
+
+        const auto no_pipe_cache = root / "no-pipe" / "_PipelineCache";
+        std::filesystem::create_directories(no_pipe_cache);
+        for (const char* name : {"GPRE00001.shaders", "GPRE00001.shaders.idx", "GPRE00001_01.00.kpm", "GPRE00001_01.00.code"}) {
+            const auto src = root / "prefer" / "_PipelineCache" / name;
+            if (std::filesystem::is_regular_file(src)) {
+                std::filesystem::copy_file(src, no_pipe_cache / name, std::filesystem::copy_options::overwrite_existing);
+            }
+        }
+
+        const auto seed_generic_mask =
+            replay(tool, root, "no-pipe", "seed-generic-mask", LiveFormats, true, true, 1, 0x3u);
+        require(seed_generic_mask.completed && liveValues(seed_generic_mask) && !seed_generic_mask.frames.empty() &&
+                    seed_generic_mask.frames.front().generic_served >= 1,
+                "the masked generic seed replay must compile and serve the generic pipeline for color_mask=0x3",
+                seed_generic_mask);
+
+        const auto no_pipe =
+            replay(tool, root, "no-pipe", "exact-module-no-pipeline", SeedFormats, false, true, 30, 0x3u);
+        const auto no_pipe_first = no_pipe.log.find(FirstDraw);
+        require(no_pipe.completed && no_pipe_first != std::string::npos,
+                "the exact-module-no-pipeline replay must complete", no_pipe);
+        require(no_pipe.log.find("[kyty-gpl] graphics pipeline libraries on") != std::string::npos,
+                "graphics pipeline libraries must be enabled during exact-module-no-pipeline", no_pipe);
+        require(seedValues(no_pipe) && no_pipe.frame == seed_generic_mask.frame,
+                "generic fallback when exact pipeline is missing must match exact output", no_pipe);
+        require(!no_pipe.frames.empty() &&
+                    std::ranges::all_of(no_pipe.frames,
+                                        [](const FrameRow& r) {
+                                            return r.draws >= 1 && r.generic_served >= 1 && r.compiles == 0 &&
+                                                   r.translations == 0;
+                                        }),
+                "when exact module is ready but exact pipeline is missing, generic must serve with zero compiles or "
+                "translations",
+                no_pipe);
+        require(countOf(no_pipe.log, BuildLine, no_pipe_first, std::string::npos) == 0,
+                "exact-module-no-pipeline must not build stages after first_draw", no_pipe);
+        require(countOf(no_pipe.log, "[kyty-defect] graphics-compile", no_pipe_first, std::string::npos) == 0,
+                "exact-module-no-pipeline must not log graphics-compile defects after first_draw", no_pipe);
+        {
+            std::smatch match;
+            require(std::regex_search(no_pipe.log, match, std::regex(R"(Shader cache: restored ([0-9]+) modules)")) &&
+                        std::stoull(match[1].str()) >= 2,
+                    "exact-module-no-pipeline must restore the cached exact modules at startup", no_pipe);
+            require(std::regex_search(
+                        no_pipe.log, match,
+                        std::regex(R"(\[kyty-gpl\] defects: graphics compiles after the first draw: ([0-9]+))")) &&
+                        std::stoull(match[1].str()) == 0,
+                    "exact-module-no-pipeline must have zero graphics compile defects after the first draw", no_pipe);
+            require(std::regex_search(
+                        no_pipe.log, match,
+                        std::regex(
+                            R"(\[kyty-gpl\] libraries built vi [0-9]+ \([^)]*\) fo [0-9]+ \([^)]*\) pr ([0-9]+) \([^)]*\) fs ([0-9]+) \([^)]*\); linked ([0-9]+) \([^)]*\); .*whole in background ([0-9]+))")) &&
+                        std::stoull(match[1].str()) == 0 && std::stoull(match[2].str()) == 0 &&
+                        std::stoull(match[3].str()) == 0 && std::stoull(match[4].str()) == 0,
+                    "exact-module-no-pipeline must not build libraries, link, or queue background whole pipelines",
+                    no_pipe);
+        }
 
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);

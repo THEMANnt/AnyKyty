@@ -1638,7 +1638,7 @@ void PipelineCache::CountAddedModule(const ProgramKey& key, const Program& progr
 	if (module.info.bindings.generic_graphics) {
 		m_has_generic_graphics.store(true, std::memory_order_relaxed);
 		const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(key.stage);
-		if (RuntimeDescriptorSwitches(key.static_state).generic_graphics &&
+		if (std::ranges::find(key.static_state, GenericGraphicsKey) != key.static_state.end() &&
 		    program.GenericModule(cursor) != nullptr) {
 			m_generic_graphics_stages.insert({key.stage, key.hash});
 		}
@@ -6678,14 +6678,16 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 						return ready;
 					}
 				}
-				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
-				    m_libraries->Linkable(key, stages)) {
+				if (ready_mode != GraphicsReadyMode::ReadyNonBlocking && !claimed && m_libraries != nullptr &&
+				    !m_unlinkable_graphics.contains(key) && m_libraries->Linkable(key, stages)) {
 					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
 						return linked;
 					}
 				}
 #endif
-				NoteMissingGraphicsPipeline(key, command.GetShaders());
+				if (ready_mode != GraphicsReadyMode::ReadyNonBlocking) {
+					NoteMissingGraphicsPipeline(key, command.GetShaders());
+				}
 				return nullptr;
 			}
 			if (m_async_stopping) {
