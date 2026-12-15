@@ -1,3 +1,4 @@
+import codecs
 import io
 import json
 import sys
@@ -168,6 +169,16 @@ class KytyAbReportTests(unittest.TestCase):
         self.assertIn("scene: draws per image B/A = 1.010 (same scene)", text)
         self.assertIn("[kyty-write-blocks] (2|2 lines) summary of the last 10 s: 400|300 guest write faults", text)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["per_arm"]["B"]["phases"], 2)
+
+    def test_redirected_log_matches_utf8(self):
+        log = self.folder / "stderr.log"
+        text = log.read_text(encoding="utf-8").replace("\n", "\r\n")
+        expected = self.analyse()
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"),
+                              (codecs.BOM_UTF32_LE, "utf-32-le"), (codecs.BOM_UTF32_BE, "utf-32-be")):
+            with self.subTest(encoding=encoding):
+                log.write_bytes(bom + text.encode(encoding))
+                self.assertEqual(self.analyse(), expected)
 
     def test_log_without_phases(self):
         empty = Path(self.temporary.name) / "empty.log"
