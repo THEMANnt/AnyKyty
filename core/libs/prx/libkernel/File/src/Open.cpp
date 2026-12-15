@@ -71,27 +71,41 @@ static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
     }
     return ::_lseeki64(fd, offset, whence);
 }
-static int NativeRead(int fd, void* buf, std::size_t n) {
+static bool NativeTransfersInParts(HANDLE handle, std::size_t n, const char* function) {
+    if (File::TransferPartBytes(n, 0) == n) return false;
+    if (::GetFileType(handle) == FILE_TYPE_DISK) return true;
     if (n > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
-        throw std::runtime_error("sceKernelRead: nbytes exceeds platform limit");
+        throw std::runtime_error(std::string(function) + ": nbytes exceeds platform limit");
     }
+    return false;
+}
+static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     if (File::IsDirectoryDescriptor(fd)) {
         errno = EISDIR;
         return -1;
     }
     const auto positioned = File::LockPositionedTransfer(fd);
-    if (WindowsDescriptorHandle_nid_no_patch(fd) == INVALID_HANDLE_VALUE) {
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
+    if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
         return -1;
     }
-    const int result = ::_read(fd, buf, static_cast<unsigned int>(n));
-    if (result < 0 && _doserrno == ERROR_NO_DATA) errno = EAGAIN;
-    return result;
+    const bool parts = NativeTransfersInParts(handle, n, "sceKernelRead");
+    std::size_t done = 0;
+    do {
+        const auto part = parts ? File::TransferPartBytes(n, done) : n;
+        const int result = ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part));
+        if (result < 0) {
+            if (done != 0) break;
+            if (_doserrno == ERROR_NO_DATA) errno = EAGAIN;
+            return -1;
+        }
+        done += static_cast<std::size_t>(result);
+        if (static_cast<std::size_t>(result) < part) break;
+    } while (done < n);
+    return static_cast<std::int64_t>(done);
 }
-static int NativeWrite(int fd, const void* buf, std::size_t n) {
-    if (n > static_cast<std::size_t>(std::numeric_limits<unsigned int>::max())) {
-        throw std::runtime_error("sceKernelWrite: nbytes exceeds platform limit");
-    }
+static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     const auto positioned = File::LockPositionedTransfer(fd);
     if (File::HasFixedSizeWrites(fd)) {
         const auto position = ::_lseeki64(fd, 0, SEEK_CUR);
@@ -99,19 +113,31 @@ static int NativeWrite(int fd, const void* buf, std::size_t n) {
         if (n == 0) return 0;
     }
     const auto shared = File::WriteSharedMemory_nid_no_patch(fd, buf, n);
-    if (shared != -2) return static_cast<int>(shared);
+    if (shared != -2) return shared;
     if (File::Appends(fd)) {
         const auto appended = File::WriteAtEnd(fd, buf, n);
-        if (appended != -2) return static_cast<int>(appended);
+        if (appended != -2) return appended;
     }
-    if (WindowsDescriptorHandle_nid_no_patch(fd) == INVALID_HANDLE_VALUE) {
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(fd);
+    if (handle == INVALID_HANDLE_VALUE) {
         errno = EBADF;
         return -1;
     }
-    const int result = ::_write(fd, buf, static_cast<unsigned int>(n));
-    if (result < 0 && errno == ENOSPC && _doserrno == 0 && ::GetFileType(reinterpret_cast<HANDLE>(::_get_osfhandle(fd))) == FILE_TYPE_PIPE) errno = EAGAIN;
-    if (result < 0 && (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(reinterpret_cast<HANDLE>(::_get_osfhandle(fd))) == FILE_TYPE_PIPE) errno = EPIPE;
-    return result;
+    const bool parts = NativeTransfersInParts(handle, n, "sceKernelWrite");
+    std::size_t done = 0;
+    do {
+        const auto part = parts ? File::TransferPartBytes(n, done) : n;
+        const int result = ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part));
+        if (result < 0) {
+            if (done != 0) break;
+            if (errno == ENOSPC && _doserrno == 0 && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EAGAIN;
+            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EPIPE;
+            return -1;
+        }
+        done += static_cast<std::size_t>(result);
+        if (static_cast<std::size_t>(result) < part) break;
+    } while (done < n);
+    return static_cast<std::int64_t>(done);
 }
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 static void IgnoreInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
@@ -405,6 +431,12 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     path = copy.c_str();
     if (copy.empty()) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
     APS5_LOG_OUT("path=%s flags=0x%X nativeFlags=0x%X mode=0%o", path, flags, MapFlags(flags), mode);
+    if (std::string_view(path) == "/dev/null") {
+        const int fd = File::OpenNullDevice(flags);
+        if (fd < 0) return SceErrorFromErrno(errno);
+        File::RememberDescriptor(fd, flags);
+        return fd;
+    }
     if (path != nullptr && File::IsRandomDevicePath(path)) {
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
         const int fd = File::OpenRandomDevice();
@@ -536,6 +568,8 @@ std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
 }
 
 constexpr int GuestEfault = 14;
+constexpr int GuestEperm = 1;
+constexpr int GuestEinval = 22;
 
 static int StatNative(const std::filesystem::path& native, bool directory, FileStat* sb) {
     std::error_code error;
@@ -597,7 +631,7 @@ static int KernelUnlink(const char* path) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
     path = copy.c_str();
     if (copy.empty()) return SceErrorFromErrno(2);
-    if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot);
+    if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot == GuestEinval ? GuestEperm : dot);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
 #ifdef _WIN32

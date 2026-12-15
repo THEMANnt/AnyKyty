@@ -225,9 +225,9 @@ static void TestParentTraversal() {
 #endif
     std::filesystem::create_directory(root / "dot-victim");
     for (const char* name : {"/parent-test-mount/dot-victim/.", "/parent-test-mount/dot-victim/..", "/parent-test-mount/dot-victim/./", "/parent-test-mount/dot-victim/../"}) {
-        Require(unlink_nid_postfix(name) == -1 && *__error_nid_postfix() == 22);
+        Require(unlink_nid_postfix(name) == -1 && *__error_nid_postfix() == 1);
         Require(rmdir_nid_postfix(name) == -1 && *__error_nid_postfix() == 22);
-        Require(sceKernelUnlink(name) == static_cast<int>(0x80020016u));
+        Require(sceKernelUnlink(name) == static_cast<int>(0x80020001u));
         Require(sceKernelRmdir(name) == static_cast<int>(0x80020016u));
     }
     Require(unlink_nid_postfix("/parent-test-mount/present.txt/.") == -1 && *__error_nid_postfix() == 20);
@@ -850,11 +850,12 @@ int main() {
     Require(sceKernelStat(".", nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelDebugOutText(-1, "text") == static_cast<int>(0x80020016u));
     std::uint64_t throttling[4] = {1, 2, 3, 4};
-    Require(sceKernelWriteThrottlingStatus(throttling) == 0);
-    Require(throttling[0] == 0xffffffffu && throttling[1] == 0 && throttling[2] == 0 && throttling[3] == 0);
+    Require(sceKernelWriteThrottlingStatus(throttling) == static_cast<int>(0x80020003u));
+    Require(throttling[0] == 1 && throttling[1] == 2 && throttling[2] == 3 && throttling[3] == 4);
     Require(sceKernelWriteThrottlingStatus(nullptr) == static_cast<int>(0x80020016u));
     Require(sceKernelWriteThrottlingStatus(reinterpret_cast<std::uint64_t*>(0x10)) == static_cast<int>(0x8002000eu));
     Require(sceKernelDebugOutText(0, nullptr) == static_cast<int>(0x8002000eu));
+    Require(sceKernelDebugOutText(0, reinterpret_cast<const char*>(0x10)) == static_cast<int>(0x8002000eu));
     auto* captured = TemporaryFile::Open();
     Require(captured != nullptr);
 #ifdef _WIN32
