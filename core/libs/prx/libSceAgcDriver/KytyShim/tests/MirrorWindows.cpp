@@ -2427,6 +2427,9 @@ const char* CheckSparseImport(GraphicContext& graphics) {
 		if (imported > before + Slack) return "importing a sparse guest range made its holes resident";
 		for (const auto at: Written) {
 			if (!reads(Sparse + at)) return "a written page of a sparse range is not imported or does not read its guest memory";
+			auto* word = reinterpret_cast<volatile uint64_t*>(Sparse + at);
+			*word = ~*word;
+			if (!reads(Sparse + at)) return "a second GPU read of an imported page missed a CPU rewrite";
 		}
 		if (view->Lookup(Sparse + Later) != 0 || view->Lookup(Sparse + Untouched) != 0) return "a hole of a sparse range is imported";
 		if (view->Totals().pending < Bytes - Written.size() * (GuestHostView::JoinBytes + Page)) return "the holes of a sparse range are not kept";
