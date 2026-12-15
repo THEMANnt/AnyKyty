@@ -188,6 +188,7 @@ public:
 	void WriteLodStats(void* dst, uint32_t size, uint32_t control);
 	void RunGarbageCollector();
 	void EmitHostCommand(Common::UniqueFunction<void>&& command, std::source_location origin = std::source_location::current());
+	void EmitTrackedHostCommand(Common::UniqueFunction<void>&& command, std::source_location origin = std::source_location::current());
 	bool HleTlasDispatch(uint64_t data_addr);
 	bool HleBlasDispatch(uint64_t data_addr);
 	void EmitHleRefit();

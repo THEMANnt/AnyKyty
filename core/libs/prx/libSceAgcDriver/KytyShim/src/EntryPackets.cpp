@@ -58,7 +58,7 @@ uint32_t CpOpAnyPs5Flip(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* b
     cp.WriteBackImages();
     cp.Flip(static_cast<int>(flip->handle), flip->index, static_cast<int>(flip->mode), flip->argument);
     if (KytyShim::Entry::OwnsFlipPacket(packet)) {
-        cp.EmitHostCommand([packet] { KytyShim::Entry::ReleaseFlipPacket(packet); });
+        cp.EmitTrackedHostCommand([packet] { KytyShim::Entry::ReleaseFlipPacket(packet); });
     }
     return AgcDriver::FlipPacketWords - 1u;
 }
@@ -72,7 +72,7 @@ uint32_t CpOpAnyPs5RenderingWait(CommandProcessor& cp, uint32_t cmd_id, const ui
              num_dw - dw, cmd_id, dw, AgcDriver::RenderingWaitPacketHeader, AgcDriver::RenderingWaitPacketWords);
     }
     if (target->mode != 0) EXIT("AnyPS5 rendering wait packet at 0x%05" PRIx32 ": mode %" PRIu32 " is not implemented\n", num_dw - dw, target->mode);
-    cp.EmitHostCommand([wait = *target] { KytyShim::Entry::WaitForRendering(wait); });
+    cp.EmitTrackedHostCommand([wait = *target] { KytyShim::Entry::WaitForRendering(wait); });
     return AgcDriver::RenderingWaitPacketWords - 1u;
 }
 

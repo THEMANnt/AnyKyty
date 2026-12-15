@@ -244,6 +244,15 @@ private:
 	int64_t                          m_coalesce_start_ns  = 0;
 	uint64_t                        m_emitted = 0;
 	uint64_t                        m_untracked_guest_write = 0;
+	std::array<uint64_t, QueueCount> m_queue_ordered {};
+	void NoteQueueOrderedSequence(uint64_t sequence) noexcept {
+		auto& floor = m_queue_ordered[m_current_queue];
+		floor       = std::max(floor, sequence);
+	}
+	void NoteQueueSynchronization(uint32_t source_queue) noexcept {
+		m_queue_ordered[m_current_queue] =
+		    std::max(m_queue_ordered[m_current_queue], m_queue_ordered[source_queue]);
+	}
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
 	size_t                        m_pending_first = 0;
