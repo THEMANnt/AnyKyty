@@ -209,18 +209,25 @@ void TestScalarOutputBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
     Require(CallPreservingErrno([&] { return sceNpCheckNpAvailability(reqId, &validId, oobU8); }) == InvalidArgument);
     Require(CallPreservingErrno([&] { return sceNpCheckNpAvailability(reqId, &validId, ro.As<std::uint8_t>()); }) == InvalidArgument);
 
+    NpCreateAsyncRequestParameter asyncParam{};
+    constexpr std::uint64_t asyncParamSize = 0x18;
+    std::memcpy(asyncParam.opaque, &asyncParamSize, sizeof(asyncParamSize));
+    const int asyncReqId = sceNpCreateAsyncRequest(&asyncParam);
+    Require(asyncReqId > 0);
+
     guard.FillWritable();
     int* exactRes = guard.ExactEnd<int>();
-    Require(sceNpPollAsync(reqId, exactRes) == 0 && *exactRes == SignedOut);
-    Require(CallPreservingErrno([&] { return sceNpPollAsync(reqId, guard.CrossingGuard<int>()); }) == InvalidArgument);
-    Require(CallPreservingErrno([&] { return sceNpPollAsync(reqId, ro.As<int>()); }) == InvalidArgument);
+    Require(sceNpPollAsync(asyncReqId, exactRes) == 0 && *exactRes == SignedOut);
+    Require(CallPreservingErrno([&] { return sceNpPollAsync(asyncReqId, guard.CrossingGuard<int>()); }) == InvalidArgument);
+    Require(CallPreservingErrno([&] { return sceNpPollAsync(asyncReqId, ro.As<int>()); }) == InvalidArgument);
 
     guard.FillWritable();
     *exactRes = 0;
-    Require(sceNpWaitAsync(reqId, exactRes) == 0 && *exactRes == SignedOut);
-    Require(CallPreservingErrno([&] { return sceNpWaitAsync(reqId, guard.CrossingGuard<int>()); }) == InvalidArgument);
-    Require(CallPreservingErrno([&] { return sceNpWaitAsync(reqId, ro.As<int>()); }) == InvalidArgument);
+    Require(sceNpWaitAsync(asyncReqId, exactRes) == 0 && *exactRes == SignedOut);
+    Require(CallPreservingErrno([&] { return sceNpWaitAsync(asyncReqId, guard.CrossingGuard<int>()); }) == InvalidArgument);
+    Require(CallPreservingErrno([&] { return sceNpWaitAsync(asyncReqId, ro.As<int>()); }) == InvalidArgument);
 
+    Require(sceNpDeleteRequest(asyncReqId) == 0);
     Require(sceNpDeleteRequest(reqId) == 0);
 }
 
