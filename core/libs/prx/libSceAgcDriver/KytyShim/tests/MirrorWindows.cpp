@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2751,42 +2752,42 @@ const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
 	auto*              guest = reinterpret_cast<uint32_t*>(address);
 	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
 	{
-		RenderContext    renderer(graphics);
-		CommandProcessor producer(renderer, 0);
+		auto renderer = std::make_unique<RenderContext>(graphics);
+		CommandProcessor producer(*renderer, 0);
 		producer.Reset();
-		auto& scheduler = renderer.GetCommandScheduler();
+		auto& scheduler = renderer->GetCommandScheduler();
 		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
-		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		const auto* view = renderer->GetBufferCache().GetGuestHostView();
 		if (view == nullptr || !view->Enabled()) {
 			g_unchecked = "the device does not import host memory";
 			return nullptr;
 		}
-		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
-		renderer.PrepareBda(false, false);
+		if (!renderer->MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer->PrepareBda(false, false);
 		const bool imported = view->Lookup(address) != 0 && view->Totals().refused == 0;
-		renderer.UnmapMemory(address, Bytes);
+		renderer->UnmapMemory(address, Bytes);
 		Finish(scheduler);
 		if (!imported) return "an import that fits the budget of its memory heap was refused";
 	}
 	SetHeapBudgetCap("1");
-	RenderContext renderer(graphics);
+	auto renderer = std::make_unique<RenderContext>(graphics);
 	SetHeapBudgetCap(nullptr);
-	CommandProcessor producer(renderer, 0);
+	CommandProcessor producer(*renderer, 0);
 	producer.Reset();
-	auto& scheduler = renderer.GetCommandScheduler();
+	auto& scheduler = renderer->GetCommandScheduler();
 	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
-	auto&       cache  = renderer.GetBufferCache();
+	auto&       cache  = renderer->GetBufferCache();
 	auto&       mirror = *cache.GetGuestMirror();
 	const auto* view   = cache.GetGuestHostView();
 	if (view == nullptr || !view->Enabled()) return "the device stopped importing host memory under a lower heap budget";
 	const auto before = view->Totals();
 	const auto check  = [&]() -> const char* {
-		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
-		renderer.PrepareBda(false, false);
+		if (!renderer->MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer->PrepareBda(false, false);
 		const auto after = view->Totals();
 		if (view->Lookup(address) != 0 || after.bytes != before.bytes) return "an import that passes the budget of its memory heap was made";
 		if (after.refused == before.refused) return "an import that passes the budget of its memory heap was not refused";
-		renderer.PrepareBda(false, true);
+		renderer->PrepareBda(false, true);
 		if (!mirror.Requested(address, Bytes)) return "a range refused for the heap budget was not requested in the mirror";
 		Finish(scheduler);
 		if (!Bound(mirror, address, Bytes)) return "a range refused for the heap budget was not bound in the mirror";
@@ -2801,7 +2802,7 @@ const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
 		return nullptr;
 	};
 	const auto* failure = check();
-	renderer.UnmapMemory(address, Bytes);
+	renderer->UnmapMemory(address, Bytes);
 	Finish(scheduler);
 	return failure;
 }
