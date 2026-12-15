@@ -143,6 +143,7 @@ public:
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
 	[[nodiscard]] StorageSpan        Storage(uint64_t logical_offset) const noexcept;
+	[[nodiscard]] uint64_t           StorageBase(vk::Buffer buffer) const noexcept;
 	template <typename Record>
 	void ForEachStorageCopy(std::span<const vk::BufferCopy> copies, CopyDirection direction, const Record& record) const {
 		if (copies.empty()) return;

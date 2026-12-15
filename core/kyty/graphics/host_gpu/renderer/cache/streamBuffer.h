@@ -110,6 +110,7 @@ private:
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	const GuestMirror*            m_mirror = nullptr;
+	uint64_t                      m_mirror_base = 0;
 	bool                          m_window   = false;
 #if defined(ANYPS5_KYTY)
 	bool                          m_device_local = false;
