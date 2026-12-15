@@ -605,6 +605,32 @@ if(BUILD_TESTING)
         add_test(NAME conventions_helpers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_helpers.py)
         set_tests_properties(conventions_helpers PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_behavior_replay COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_behavior_replay.py)
+        add_test(NAME tools_check_conventions_comment_masking COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_comment_masking.py)
+        add_test(NAME tools_check_linux_release_abi COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_linux_release_abi.py)
+        add_test(NAME tools_compare_sanitizer_runs COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_compare_sanitizer_runs.py)
+        add_test(NAME tools_ctest_bundle COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle.py)
+        add_test(NAME tools_ctest_bundle_compare COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle_compare.py)
+        add_test(NAME tools_frame_capture_minimize_replay COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_capture_minimize_replay.py)
+        add_test(NAME tools_frame_timing_report COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_timing_report.py)
+        add_test(NAME tools_import_retest COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_import_retest.py)
+        add_test(NAME tools_pr_overlap_from_file COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_from_file.py)
+        add_test(NAME tools_runtime_call_graph COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_runtime_call_graph.py)
+        add_test(NAME configure_seed_check_name_round_trip COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py ConfigureSeedCheckNameRoundTripTests)
+        add_test(NAME pr_overlap_branch_selection COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_branch_scan.py BranchSelectionTests BranchPathTests BranchAliasTests ExportChangeTests)
         add_test(NAME test_registration COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_test_registration.py)
         set_tests_properties(test_registration PROPERTIES TIMEOUT 60)
