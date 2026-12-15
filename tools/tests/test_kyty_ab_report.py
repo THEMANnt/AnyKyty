@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import kyty_ab_report
@@ -179,6 +180,21 @@ class KytyAbReportTests(unittest.TestCase):
             with self.subTest(encoding=encoding):
                 log.write_bytes(bom + text.encode(encoding))
                 self.assertEqual(self.analyse(), expected)
+
+    def test_short_utf32_prefix(self):
+        line = session_lines()[0]
+        data = codecs.BOM_UTF32_LE + line.encode("utf-32-le")
+        stream = io.BufferedReader(io.BytesIO(data), buffer_size=2)
+        with patch.object(Path, "open", return_value=stream):
+            self.assertEqual(kyty_ab_report.read_log(self.folder / "stderr.log"), [line])
+
+    def test_utf8_log_prefix(self):
+        log = self.folder / "stderr.log"
+        line = session_lines()[0]
+        log.write_bytes(codecs.BOM_UTF8 + line.encode("utf-8"))
+        self.assertEqual(kyty_ab_report.read_log(log), [line])
+        log.write_bytes(codecs.BOM_UTF8[:2])
+        self.assertEqual(kyty_ab_report.read_log(log), ["\ufffd"])
 
     def test_log_without_phases(self):
         empty = Path(self.temporary.name) / "empty.log"

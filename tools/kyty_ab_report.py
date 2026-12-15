@@ -47,13 +47,14 @@ def read_lines(path):
 
 def read_log(path):
     with Path(path).open("rb") as stream:
-        prefix = stream.peek(4)[:4]
+        prefix = stream.read(4)
+        stream.seek(0)
         if prefix in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
             encoding = "utf-32"
         elif prefix[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
             encoding = "utf-16"
         else:
-            encoding = "utf-8"
+            encoding = "utf-8-sig" if prefix.startswith(codecs.BOM_UTF8) else "utf-8"
         with io.TextIOWrapper(stream, encoding=encoding, errors="replace") as log:
             return log.read().splitlines()
 
