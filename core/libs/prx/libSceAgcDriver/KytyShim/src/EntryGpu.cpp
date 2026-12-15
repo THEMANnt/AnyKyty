@@ -688,7 +688,10 @@ extern "C" void AgcDriverWaitIdle_nid_postfix() try {
     gpu.WaitForIdle();
     gpu.SendCommandSync([&renderer] {
         auto& scheduler = renderer.GetCommandScheduler();
-        if (scheduler.Active()) scheduler.Finish();
+        if (scheduler.Active()) {
+            renderer.ProcessIndirectWrites();
+            scheduler.Finish();
+        }
     });
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();

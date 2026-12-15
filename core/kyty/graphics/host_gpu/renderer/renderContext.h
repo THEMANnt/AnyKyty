@@ -181,6 +181,7 @@ public:
 	                BdaFullSyncCause cause = {});
 	void               PrepareHackMarks();
 	void PrepareShaderBda(std::span<const ShaderStageRuntime* const> stages, bool may_write);
+	void               ProcessIndirectWrites();
 	void               RunGarbageCollector();
 	[[nodiscard]] uint64_t RayQueryUserPointer(const RayTracing::TlasSource& source, std::span<const uint32_t> user);
 	void NoteHleTlas(uint64_t header, uint64_t size, std::vector<uint64_t> blases);
