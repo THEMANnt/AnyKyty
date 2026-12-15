@@ -1882,7 +1882,7 @@ class CheckCompileEntriesTests(unittest.TestCase):
                 check_compile.entries(Path(directory) / "missing-build")
 
 
-class DefaultBaseTests(unittest.TestCase):
+class CheckCompileDefaultBaseTests(unittest.TestCase):
     def _init_repo(self, directory, branch):
         repo = Path(directory) / "repo"
         repo.mkdir()
