@@ -11,4 +11,4 @@
 
 ## add Functional
 
-- [wcstod](../../../core/libs/prx/libc/src/Strings.cpp) (libc) parses through `strtod` and follows the rule of the `strtod` entry, as the `libc.prx` `wcstod` of eleven titles does. The console's `wcstod` matched its `strtod` and this port for 14 tested strings, hexadecimal subnormals included, at MXCSR 0x1f80; at 0x9fc0 three subnormal strings give 0 (flush to zero). Payload process, firmware 11.60, two runs, 2-byte `wchar_t`; prototypes assumed; a title process may differ; titles unmeasured.
+- [wcstod](../../../core/libs/prx/libc/src/Strings.cpp) (libc) parses through `strtod` and follows the rule of the `strtod` entry, matching Windows measurements of `wcstod` in eleven title-bundled `libc.prx` builds. The console's `wcstod` matched its `strtod` and this port for 14 tested strings, hexadecimal subnormals included, at MXCSR 0x1f80; at 0x9fc0 three subnormal strings give 0 (flush to zero). Payload process, firmware 11.60, two runs, 2-byte `wchar_t`; prototypes assumed; a title process may differ; titles unmeasured.
