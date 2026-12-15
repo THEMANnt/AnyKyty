@@ -1,6 +1,6 @@
 # AGENTS.md
 
-AnyPS5 relinks PS5 executables into native Linux or Windows programs that run against reimplemented system libraries; it is not an emulator. The rules are [CONTRIBUTING.md](CONTRIBUTING.md) and [CONVENTIONS](docs/dev/CONVENTIONS.md); these are the ones agents break.
+AnyPS5 relinks PS5 executables into native Linux or Windows programs that run against reimplemented system libraries; it is not an emulator. The rules are [CONTRIBUTING.md](CONTRIBUTING.md) and [CONVENTIONS](docs/dev/CONVENTIONS.md); these are the ones agents break. Setup for each coding agent harness, and how agents behave on pull requests, is in [AGENT_HARNESSES](docs/dev/AGENT_HARNESSES.md).
 
 On the `AnyKyty` branch, read [docs/dev/START_HERE.md](docs/dev/START_HERE.md) first: pull requests target `AnyKyty`, the conventions check runs with `--base origin/AnyKyty`, and a speed claim is an in-run `KYTY_AB` A/B read by `tools/kyty_ab_report.py`.
 
