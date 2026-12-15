@@ -16,6 +16,7 @@
 
 static constexpr int GuestEagain = 35;
 static constexpr int GuestEfault = 14;
+static constexpr int GuestEinval = 22;
 static constexpr int GuestEnametoolong = 63;
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -40,6 +41,13 @@ static void TestMutex() {
     RequireThrows([] { pthread_mutex_setname_np_nid_postfix(nullptr, "mutex"); });
     Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0);
     RequireThrows([&] { pthread_mutex_setname_np_nid_postfix(&mutex, "destroyed"); });
+    PthreadMutex fresh = nullptr;
+    Require(pthread_mutex_init_nid_postfix(&fresh, nullptr) == 0);
+    Require(pthread_mutex_setname_np_nid_postfix(&fresh, nullptr) == GuestEinval && !fresh->_named);
+    Require(pthread_mutex_setname_np_nid_postfix(&fresh, std::string(32, 'a').c_str()) == GuestEnametoolong && !fresh->_named);
+    Require(pthread_mutex_setname_np_nid_postfix(&fresh, std::string(1024, 'a').c_str()) == GuestEnametoolong && !fresh->_named);
+    Require(pthread_mutex_setname_np_nid_postfix(&fresh, std::string(31, 'a').c_str()) == 0 && fresh->_name == std::string(31, 'a'));
+    Require(pthread_mutex_destroy_nid_postfix(&fresh) == 0);
 }
 
 static void TestRwlock() {
@@ -117,7 +125,7 @@ static void TestMutexBadPointers() {
     for (const char* name : badName) Require(pthread_mutex_setname_np_nid_postfix(&mutex, name) == GuestEfault && !mutex->_named);
     const std::string longName(1024, 'a');
     Require(pthread_mutex_setname_np_nid_postfix(&mutex, longName.c_str()) == GuestEnametoolong && !mutex->_named);
-    Require(pthread_mutex_setname_np_nid_postfix(&mutex, nullptr) == 0 && !mutex->_named);
+    Require(pthread_mutex_setname_np_nid_postfix(&mutex, nullptr) == GuestEinval && !mutex->_named);
     Require(pthread_mutex_setname_np_nid_postfix(&mutex, guard.Name("edge")) == 0 && mutex->_name == "edge");
     Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0);
 }
