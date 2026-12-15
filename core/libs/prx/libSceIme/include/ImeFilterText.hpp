@@ -9,6 +9,7 @@
 
 #include "ImeFilterCodepages.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace ime_filter {
 
@@ -135,38 +136,43 @@ constexpr bool KeepClassified(std::uint32_t c, std::uint64_t mask, std::uint32_t
     return false;
 }
 
+inline constexpr std::uint16_t kKeepBitAscii = 1u << 0;
+inline constexpr std::uint16_t kKeepBitLimit17F = 1u << 1;
+inline constexpr std::uint16_t kKeepBitPunctLatin = 1u << 2;
+inline constexpr std::uint16_t kKeepBitAbsent0 = 1u << 3;
+inline constexpr std::uint16_t kKeepBitAbsent1 = 1u << 4;
+inline constexpr std::uint16_t kKeepBitAbsent2 = 1u << 5;
+inline constexpr std::uint16_t kKeepBitAbsent3 = 1u << 6;
+inline constexpr std::uint16_t kKeepBitAbsent4 = 1u << 7;
+inline constexpr std::uint16_t kKeepBitAbsent5 = 1u << 8;
+inline constexpr std::uint16_t kKeepBitAbsent6 = 1u << 9;
+inline constexpr std::uint16_t kKeepBitAbsent7 = 1u << 10;
+inline constexpr std::uint16_t kKeepBitCyrillic = 1u << 11;
+inline constexpr std::uint16_t kKeepBitThai = 1u << 12;
+inline constexpr std::uint16_t kKeepBitHighBit = 1u << 13;
+inline constexpr std::uint16_t kKeepBitType4 = 1u << 14;
+
 inline std::uint16_t ComputeKeepBits(std::uint32_t c) {
-    constexpr std::uint16_t kBitAscii = 1u << 0;
-    constexpr std::uint16_t kBitLimit17F = 1u << 1;
-    constexpr std::uint16_t kBitPunctLatin = 1u << 2;
-    constexpr std::uint16_t kBitAbsent0 = 1u << 3;
-    constexpr std::uint16_t kBitAbsent1 = 1u << 4;
-    constexpr std::uint16_t kBitAbsent2 = 1u << 5;
-    constexpr std::uint16_t kBitAbsent3 = 1u << 6;
-    constexpr std::uint16_t kBitAbsent4 = 1u << 7;
-    constexpr std::uint16_t kBitAbsent5 = 1u << 8;
-    constexpr std::uint16_t kBitAbsent6 = 1u << 9;
-    constexpr std::uint16_t kBitAbsent7 = 1u << 10;
-    constexpr std::uint16_t kBitCyrillic = 1u << 11;
-    constexpr std::uint16_t kBitThai = 1u << 12;
-    constexpr std::uint16_t kBitHighBit = 1u << 13;
-    constexpr std::uint16_t kBitType4 = 1u << 14;
     std::uint16_t bits = 0;
-    if (c < 0x7fu) bits |= kBitAscii;
-    if (c < 0x17fu) bits |= kBitLimit17F;
-    if (In(kPunctuationLatin, c)) bits |= kBitPunctLatin;
-    if (In(kModifierLetters, c)) bits |= kBitAbsent0;
-    if (IsVietnameseExtension(c)) bits |= kBitAbsent1;
-    if (static_cast<std::uint16_t>(c - 0x370u) < 0x72u || (c & 0xfff0u) == 0x3f0u) bits |= kBitAbsent2;
-    if ((c & 0xff00u) == 0x600u || (c & 0xfffcu) == 0x200cu) bits |= kBitAbsent3;
-    if (InCodepageA(c)) bits |= kBitAbsent4;
-    if (static_cast<std::uint16_t>(c + 0xf0u) <= 9u || In(kPunctuationFullwidthNoProlong, c) || InCodepageB(c)) bits |= kBitAbsent5;
-    if (static_cast<std::uint16_t>(c + 0xf0u) <= 9u || In(kPunctuationFullwidth, c)) bits |= kBitAbsent6;
-    if (static_cast<std::uint16_t>(c - 0x3130u) < 0x60u || static_cast<std::uint16_t>(c + 0x5400u) < 0x2bb0u) bits |= kBitAbsent7;
-    if ((c & 0xff00u) == 0x400u) bits |= kBitCyrillic;
-    if ((c & 0xff80u) == 0xe00u) bits |= kBitThai;
-    if ((c & 0xfffcu) == 0x218u) bits |= kBitHighBit;
-    if (static_cast<std::uint16_t>(c - 0x30u) <= 9u || In(kNumberSeparators, c)) bits |= kBitType4;
+    if (c < 0x7fu) bits |= kKeepBitAscii;
+    if (c < 0x17fu) bits |= kKeepBitLimit17F;
+    if (In(kPunctuationLatin, c)) bits |= kKeepBitPunctLatin;
+    if (In(kModifierLetters, c)) bits |= kKeepBitAbsent0;
+    if (IsVietnameseExtension(c)) bits |= kKeepBitAbsent1;
+    if (static_cast<std::uint16_t>(c - 0x370u) < 0x72u || (c & 0xfff0u) == 0x3f0u) bits |= kKeepBitAbsent2;
+    if ((c & 0xff00u) == 0x600u || (c & 0xfffcu) == 0x200cu) bits |= kKeepBitAbsent3;
+    if (InCodepageA(c)) bits |= kKeepBitAbsent4;
+    if (static_cast<std::uint16_t>(c + 0xf0u) <= 9u || In(kPunctuationFullwidthNoProlong, c) || InCodepageB(c)) {
+        bits |= kKeepBitAbsent5;
+    }
+    if (static_cast<std::uint16_t>(c + 0xf0u) <= 9u || In(kPunctuationFullwidth, c)) bits |= kKeepBitAbsent6;
+    if (static_cast<std::uint16_t>(c - 0x3130u) < 0x60u || static_cast<std::uint16_t>(c + 0x5400u) < 0x2bb0u) {
+        bits |= kKeepBitAbsent7;
+    }
+    if ((c & 0xff00u) == 0x400u) bits |= kKeepBitCyrillic;
+    if ((c & 0xff80u) == 0xe00u) bits |= kKeepBitThai;
+    if ((c & 0xfffcu) == 0x218u) bits |= kKeepBitHighBit;
+    if (static_cast<std::uint16_t>(c - 0x30u) <= 9u || In(kNumberSeparators, c)) bits |= kKeepBitType4;
     return bits;
 }
 
@@ -182,42 +188,27 @@ inline const std::array<std::uint16_t, 65536>& KeepClassTable() {
 }
 
 inline std::uint16_t BuildFilterMask(std::uint32_t type, std::uint64_t mask, std::uint32_t limit) {
-    constexpr std::uint16_t kBitAscii = 1u << 0;
-    constexpr std::uint16_t kBitLimit17F = 1u << 1;
-    constexpr std::uint16_t kBitPunctLatin = 1u << 2;
-    constexpr std::uint16_t kBitAbsent0 = 1u << 3;
-    constexpr std::uint16_t kBitAbsent1 = 1u << 4;
-    constexpr std::uint16_t kBitAbsent2 = 1u << 5;
-    constexpr std::uint16_t kBitAbsent3 = 1u << 6;
-    constexpr std::uint16_t kBitAbsent4 = 1u << 7;
-    constexpr std::uint16_t kBitAbsent5 = 1u << 8;
-    constexpr std::uint16_t kBitAbsent6 = 1u << 9;
-    constexpr std::uint16_t kBitAbsent7 = 1u << 10;
-    constexpr std::uint16_t kBitCyrillic = 1u << 11;
-    constexpr std::uint16_t kBitThai = 1u << 12;
-    constexpr std::uint16_t kBitHighBit = 1u << 13;
-    constexpr std::uint16_t kBitType4 = 1u << 14;
-    if (type == 4u) return kBitType4;
-    if (type == 1u || type == 3u || type == 0x102u) return kBitAscii;
+    if (type == 4u) return kKeepBitType4;
+    if (type == 1u || type == 3u || type == 0x102u) return kKeepBitAscii;
     if (type == 0x100u) {
-        std::uint16_t active = kBitLimit17F;
-        if ((mask & kClassVietnamese) != 0) active |= kBitAbsent1;
-        if (HighBitSet(mask)) active |= kBitHighBit;
+        std::uint16_t active = kKeepBitLimit17F;
+        if ((mask & kClassVietnamese) != 0) active |= kKeepBitAbsent1;
+        if (HighBitSet(mask)) active |= kKeepBitHighBit;
         return active;
     }
-    std::uint16_t active = kBitAscii | kBitPunctLatin;
-    if (limit == 0x17fu) active |= kBitLimit17F;
-    if ((mask & kAbsentMasks[0]) != 0) active |= kBitAbsent0;
-    if ((mask & kAbsentMasks[1]) != 0) active |= kBitAbsent1;
-    if ((mask & kAbsentMasks[2]) != 0) active |= kBitAbsent2;
-    if ((mask & kAbsentMasks[3]) != 0) active |= kBitAbsent3;
-    if ((mask & kAbsentMasks[4]) != 0) active |= kBitAbsent4;
-    if ((mask & kAbsentMasks[5]) != 0) active |= kBitAbsent5;
-    if ((mask & kAbsentMasks[6]) != 0) active |= kBitAbsent6;
-    if ((mask & kAbsentMasks[7]) != 0) active |= kBitAbsent7;
-    if ((kClassCyrillic & mask) != 0) active |= kBitCyrillic;
-    if ((mask & kClassThai) != 0) active |= kBitThai;
-    if (HighBitSet(mask)) active |= kBitHighBit;
+    std::uint16_t active = kKeepBitAscii | kKeepBitPunctLatin;
+    if (limit == 0x17fu) active |= kKeepBitLimit17F;
+    if ((mask & kAbsentMasks[0]) != 0) active |= kKeepBitAbsent0;
+    if ((mask & kAbsentMasks[1]) != 0) active |= kKeepBitAbsent1;
+    if ((mask & kAbsentMasks[2]) != 0) active |= kKeepBitAbsent2;
+    if ((mask & kAbsentMasks[3]) != 0) active |= kKeepBitAbsent3;
+    if ((mask & kAbsentMasks[4]) != 0) active |= kKeepBitAbsent4;
+    if ((mask & kAbsentMasks[5]) != 0) active |= kKeepBitAbsent5;
+    if ((mask & kAbsentMasks[6]) != 0) active |= kKeepBitAbsent6;
+    if ((mask & kAbsentMasks[7]) != 0) active |= kKeepBitAbsent7;
+    if ((kClassCyrillic & mask) != 0) active |= kKeepBitCyrillic;
+    if ((mask & kClassThai) != 0) active |= kKeepBitThai;
+    if (HighBitSet(mask)) active |= kKeepBitHighBit;
     return active;
 }
 
@@ -269,30 +260,23 @@ inline std::uint32_t FilterText(char16_t* dst, std::int32_t* out_length, std::ui
             return kErrorInvalidAddress;
         }
         bool stopped = false;
+        auto filterChunk = [&](auto&& push) {
+            for (std::size_t offset = 0; offset < units && room != 0; ++offset) {
+                const char16_t unit = chunk[offset];
+                if (unit == 0) {
+                    stopped = true;
+                    break;
+                }
+                if ((table[unit] & activeMask) != 0) {
+                    push(unit);
+                    --room;
+                }
+            }
+        };
         if (useStack) {
-            for (std::size_t offset = 0; offset < units && room != 0; ++offset) {
-                const char16_t unit = chunk[offset];
-                if (unit == 0) {
-                    stopped = true;
-                    break;
-                }
-                if ((table[unit] & activeMask) != 0) {
-                    stackBuffered[stackSize++] = unit;
-                    --room;
-                }
-            }
+            filterChunk([&](char16_t unit) { stackBuffered[stackSize++] = unit; });
         } else {
-            for (std::size_t offset = 0; offset < units && room != 0; ++offset) {
-                const char16_t unit = chunk[offset];
-                if (unit == 0) {
-                    stopped = true;
-                    break;
-                }
-                if ((table[unit] & activeMask) != 0) {
-                    heapBuffered.push_back(unit);
-                    --room;
-                }
-            }
+            filterChunk([&](char16_t unit) { heapBuffered.push_back(unit); });
         }
         if (stopped) break;
         index += units;
@@ -311,15 +295,27 @@ inline std::uint32_t FilterText(char16_t* dst, std::int32_t* out_length, std::ui
     }
 
     const std::size_t byte_count = outUnits * sizeof(char16_t);
-    if (!GuestWritable_nid_no_patch(out_length, sizeof(*out_length)) ||
-        !GuestWritable_nid_no_patch(dst, byte_count)) {
-        return kErrorInvalidAddress;
+    {
+        const int savedErrno = errno;
+        bool writable = false;
+        {
+            const GuestArena::HostWrite lengthWrite(out_length, sizeof(*out_length));
+            if (lengthWrite.Open() && GuestWritable_nid_no_patch(out_length, sizeof(*out_length))) {
+                const GuestArena::HostWrite dstWrite(dst, byte_count);
+                writable = dstWrite.Open() && GuestWritable_nid_no_patch(dst, byte_count);
+            }
+        }
+        errno = savedErrno;
+        if (!writable) return kErrorInvalidAddress;
     }
 
     const std::int32_t final_length = static_cast<std::int32_t>(outUnits - 1);
-    if (!GuestCopyOut_nid_no_patch(dst, outPtr, byte_count) ||
-        !GuestCopyOut_nid_no_patch(out_length, &final_length, sizeof(final_length))) {
-        return kErrorInvalidAddress;
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(dst, outPtr, byte_count) &&
+                            GuestCopyOut_nid_no_patch(out_length, &final_length, sizeof(final_length));
+        errno = savedErrno;
+        if (!copied) return kErrorInvalidAddress;
     }
     return 0;
 }
