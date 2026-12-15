@@ -221,7 +221,7 @@ int main() {
     RequireError(GUEST_RLIMIT_NPROC, nullptr, GUEST_EFAULT);
     const GuestResourceLimit nofile = GuestLimit(GUEST_RLIMIT_NOFILE);
     const int tableSize = getdtablesize_nid_postfix();
-    std::int64_t expectedTableSize = nofile.rlim_cur;
+    std::int64_t expectedTableSize = std::min(nofile.rlim_cur, GUEST_OPEN_FILES_PER_PROCESS);
 #ifndef _WIN32
     expectedTableSize = std::min(expectedTableSize, static_cast<std::int64_t>(::getdtablesize()));
 #endif
