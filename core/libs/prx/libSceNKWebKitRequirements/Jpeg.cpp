@@ -322,6 +322,39 @@ static void SyncMarkersToGuest(JpegBinding* b) {
     b->synced_marker_tail = tailHm;
 }
 
+static void SyncScanlineGuestToHost(JpegBinding* b) {
+    auto* g = b->guest_cinfo;
+    auto* h = &b->host_cinfo;
+    if (g->err) b->host_err.trace_level = g->err->trace_level;
+    if (g->src) {
+        b->host_src.next_input_byte = g->src->next_input_byte;
+        b->host_src.bytes_in_buffer = static_cast<size_t>(g->src->bytes_in_buffer);
+    }
+    static_cast<void>(h);
+}
+
+static void SyncScanlineHostToGuest(JpegBinding* b) {
+    auto* g = b->guest_cinfo;
+    auto* h = &b->host_cinfo;
+    if (g->src) {
+        g->src->next_input_byte = b->host_src.next_input_byte;
+        g->src->bytes_in_buffer = static_cast<uint64_t>(b->host_src.bytes_in_buffer);
+    }
+    g->output_scanline = h->output_scanline;
+    g->input_scan_number = h->input_scan_number;
+    g->input_iMCU_row = h->input_iMCU_row;
+    g->output_scan_number = h->output_scan_number;
+    g->output_iMCU_row = h->output_iMCU_row;
+    g->restart_interval = h->restart_interval;
+    g->comps_in_scan = h->comps_in_scan;
+    g->MCUs_per_row = h->MCUs_per_row;
+    g->MCU_rows_in_scan = h->MCU_rows_in_scan;
+    g->blocks_in_MCU = h->blocks_in_MCU;
+    g->unread_marker = h->unread_marker;
+    g->global_state = h->global_state;
+    SyncMarkersToGuest(b);
+}
+
 static void SyncGuestToHost(JpegBinding* b) {
     auto* g = b->guest_cinfo;
     auto* h = &b->host_cinfo;
@@ -466,9 +499,7 @@ NKWebKit::GuestJpegErrorMgr* APS5_VABI jpeg_std_error_nid_postfix(NKWebKit::Gues
     localErr.first_addon_message = 0;
     localErr.last_addon_message = 0;
 
-    const int savedErrno = errno;
     const bool copiedOut = GuestCopyOut_nid_no_patch(err, &localErr, sizeof(localErr));
-    errno = savedErrno;
     if (!copiedOut) throw std::invalid_argument("libjpeg: unwritable error manager");
     return err;
 }
@@ -561,12 +592,12 @@ uint32_t APS5_VABI jpeg_read_scanlines_nid_postfix(NKWebKit::GuestJpegDecompress
     auto* b = FindBinding(cinfo);
     if (!b) throw std::invalid_argument("libjpeg: the decompression object was not created by jpeg_CreateDecompress");
     JDIMENSION ret = 0;
-    SyncGuestToHost(b);
+    SyncScanlineGuestToHost(b);
     if (!RunGuarded(b, [&] { ret = jpeg_read_scanlines(&b->host_cinfo, reinterpret_cast<JSAMPARRAY>(scanlines), max_lines); })) {
         HandleException(b);
         return 0;
     }
-    SyncHostToGuest(b);
+    SyncScanlineHostToGuest(b);
     return static_cast<uint32_t>(ret);
 }
 
