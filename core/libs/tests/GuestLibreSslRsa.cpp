@@ -925,6 +925,19 @@ constexpr std::uint64_t RsaBignumFailure = 0x04FFF003;
 constexpr std::uint64_t RsaKeySizeTooSmall = 0x04FFF078;
 constexpr std::uint64_t SmallestSievePrime = 17863;
 
+struct ProgressCallback {
+    std::uint32_t version;
+    void* argument;
+    int (APS5_VABI *call)(int, int, void*);
+};
+
+static int APS5_VABI StopKeygen(int stage, int count, void* opaque) {
+    Require(stage == 0 && count == 0);
+    auto* callback = static_cast<ProgressCallback*>(opaque);
+    ++*static_cast<int*>(callback->argument);
+    return 0;
+}
+
 struct MpiNumber {
     mbedtls_mpi value;
     MpiNumber() { mbedtls_mpi_init(&value); }
@@ -989,6 +1002,17 @@ static bool SieveSurvivor(const void* field) {
     return true;
 }
 
+static void TestGenerateKeyProgress(Bignum* exponent) {
+    auto* rsa = RSA_new_nid_postfix();
+    int calls = 0;
+    ProgressCallback callback {2, &calls, StopKeygen};
+    ERR_clear_error_nid_postfix();
+    Require(RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &callback) == 0);
+    Require(calls == 1 && rsa->n != nullptr && static_cast<TestBignum*>(rsa->n)->top == 0);
+    RequireErrors({RsaBignumFailure});
+    RSA_free_nid_postfix(rsa);
+}
+
 static void TestGenerateKey() {
     TestBignum* exponent = AllocatedBignum(65537);
     auto* empty = reinterpret_cast<Bignum*>(exponent);
@@ -1007,7 +1031,7 @@ static void TestGenerateKey() {
     rsa->meth = nullptr;
     RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, empty, nullptr); });
     rsa->meth = defaultMethod;
-    RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, empty, &marker); });
+    TestGenerateKeyProgress(empty);
     RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, nullptr, nullptr); });
     TestBignum* even = AllocatedBignum(65536);
     RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, reinterpret_cast<Bignum*>(even), nullptr); });
