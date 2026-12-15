@@ -2434,39 +2434,38 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (const auto* gen = try_generic()) {
 					return gen;
 				}
-#if defined(ANYPS5_KYTY)
-				if (t_execute_unlocked) {
-					entry = m_program_cache.find(m_lookup_key);
-				}
-#endif
+				entry = m_program_cache.find(m_lookup_key);
 			}
 		}
-		if (failed) {
+		if (entry != m_program_cache.end()) {
+			auto& refreshed = entry->second;
+			if (failed) {
+#if defined(ANYPS5_KYTY)
+				if (const auto* sister = serve_sampler_form()) return sister;
+#endif
+				skip_failure(*refreshed.resource_plan);
+				if (retry_runtime_buffers) return route_runtime_buffers();
+				return retry_runtime_samplers ? route_runtime_samplers() : nullptr;
+			}
 #if defined(ANYPS5_KYTY)
 			if (const auto* sister = serve_sampler_form()) return sister;
-#endif
-			skip_failure(*entry->second.resource_plan);
-			if (retry_runtime_buffers) return route_runtime_buffers();
-			return retry_runtime_samplers ? route_runtime_samplers() : nullptr;
-		}
-#if defined(ANYPS5_KYTY)
-		if (const auto* sister = serve_sampler_form()) return sister;
-		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			if (specialized && !runtime_buffers && !runtime_samplers &&
-			    cached.specialization.buffers.size() > cached.resource_plan->info.buffers.size() &&
-			    ShaderRecompiler::IR::HasIndirectBuffers(*cached.resource_plan)) {
-				const auto prepared = m_program_cache.find(WithRuntimeBuffers(entry->first));
-				if (prepared != m_program_cache.end() && !prepared->second.modules.empty())
-					return route_runtime_buffers();
+			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				if (specialized && !runtime_buffers && !runtime_samplers &&
+				    refreshed.specialization.buffers.size() > refreshed.resource_plan->info.buffers.size() &&
+				    ShaderRecompiler::IR::HasIndirectBuffers(*refreshed.resource_plan)) {
+					const auto prepared = m_program_cache.find(WithRuntimeBuffers(entry->first));
+					if (prepared != m_program_cache.end() && !prepared->second.modules.empty())
+						return route_runtime_buffers();
+				}
 			}
-		}
-		if (specialized && !cached.failed_variants.empty() &&
-		    cached.Failed(cached.specialization, push_data_cursor)) {
-			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
-			Common::SkipLog::Fail(Common::SkipLog::Cause::FailedVariant, params.hash);
-			return nullptr;
-		}
+			if (specialized && !refreshed.failed_variants.empty() &&
+			    refreshed.Failed(refreshed.specialization, push_data_cursor)) {
+				ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+				Common::SkipLog::Fail(Common::SkipLog::Cause::FailedVariant, params.hash);
+				return nullptr;
+			}
 #endif
+		}
 	}
 #if defined(ANYPS5_KYTY)
 	if (entry == m_program_cache.end()) {
@@ -2475,11 +2474,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if (const auto* gen = try_generic()) {
 					return gen;
 				}
-#if defined(ANYPS5_KYTY)
-				if (t_execute_unlocked) {
-					entry = m_program_cache.find(m_lookup_key);
-				}
-#endif
+				entry = m_program_cache.find(m_lookup_key);
 			}
 		}
 		if (entry == m_program_cache.end()) {
