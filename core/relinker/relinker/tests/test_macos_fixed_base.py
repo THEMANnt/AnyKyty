@@ -9,7 +9,7 @@ import tempfile
 from test_linux_fixed_base import ENTRY, SLOT, fixture
 from test_macos_output import IMAGE_BASE, MachO
 
-BASE = 0x400000
+BASE = 0x140010000
 LOAD_RVA = 0x10000
 
 
