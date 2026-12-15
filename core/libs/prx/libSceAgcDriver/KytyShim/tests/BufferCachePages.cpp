@@ -891,6 +891,13 @@ const char* CheckSplitBufferBounds(GraphicContext& graphics, CommandScheduler& s
 	const Buffer second(graphics, scheduler, bank, bank, MirrorWindow {right.buffer, right.address, bank, &mirror});
 	if (!first.IsInBounds(bank - Page, Page) || !second.IsInBounds(bank, Page)) return "a buffer rejected its own page";
 	if (first.IsInBounds(bank, Page) || second.IsInBounds(bank - Page, Page)) return "a buffer accepted another buffer's page";
+	if (first.Offset(bank - Page) != bank - Page || second.Offset(bank) != 0 || second.Offset(2 * bank - Page) != bank - Page)
+		return "a buffer offset includes the preceding storage";
+	if (first.GuestAddress(bank - Page) != bank - Page || second.GuestAddress(0) != bank || second.GuestAddress(bank - Page) != 2 * bank - Page)
+		return "a local offset resolved to the wrong guest page";
+	if (first.Offset(bank) != UINT64_MAX || second.Offset(bank - Page) != UINT64_MAX ||
+	    first.GuestAddress(bank) != UINT64_MAX || second.GuestAddress(UINT64_MAX) != UINT64_MAX)
+		return "a buffer translated an offset outside its storage";
 	return nullptr;
 }
 

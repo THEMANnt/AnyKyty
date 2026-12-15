@@ -568,6 +568,12 @@ GuestMirror::StorageSpan GuestMirror::Storage(uint64_t logical_offset) const noe
 	        std::min(m_storage_size - offset, m_size - logical_offset)};
 }
 
+uint64_t GuestMirror::StorageBase(vk::Buffer buffer) const noexcept {
+	const auto storage = std::ranges::find(m_storage, buffer, &StorageBuffer::buffer);
+	EXIT_IF(storage == m_storage.end());
+	return static_cast<uint64_t>(storage - m_storage.begin()) * m_storage_size;
+}
+
 vk::Buffer GuestMirror::Handle() const noexcept {
 	if (m_storage.size() > 1) EXIT("[kyty-mirror] a split mirror needs a storage offset\n");
 	return Storage(0).buffer;
