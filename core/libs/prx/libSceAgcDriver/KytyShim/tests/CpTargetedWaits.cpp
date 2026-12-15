@@ -341,7 +341,10 @@ const char* ProbeKnownReleaseMemNoFalseSuspend(GraphicContext& graphics) {
 
 			AppendCsSetupAndDispatch(comp_disp, code_addr, other_buf, static_cast<uint32_t>(Page));
 			gpu.SubmitCompute(0x20u, comp_disp);
-			gpu.WaitForIdle();
+			std::binary_semaphore drained {0};
+			gpu.SendCommand([&] { drained.release(); });
+			Require(drained.try_acquire_for(std::chrono::seconds(5)),
+			        "execute thread did not drain before other-queue wait probe");
 
 			AppendWaitRegMem32Equal(gfx_wait, label2, Label2Val);
 			AppendWaitRegMem32Equal(gfx_wait, sentinel2, 1u);
@@ -370,7 +373,10 @@ const char* ProbeKnownReleaseMemNoFalseSuspend(GraphicContext& graphics) {
 			AppendReleaseMem32(gfx3_rel, label3, Label3Val);
 			AppendCsSetupAndDispatch(gfx3_rel, code_addr, other_buf, static_cast<uint32_t>(Page));
 			gpu.Submit(gfx3_rel);
-			gpu.WaitForIdle();
+			std::binary_semaphore drained {0};
+			gpu.SendCommand([&] { drained.release(); });
+			Require(drained.try_acquire_for(std::chrono::seconds(5)),
+			        "execute thread did not drain before same-queue wait probe");
 
 			AppendWaitRegMem32Equal(gfx3_wait, label3, Label3Val);
 			AppendWaitRegMem32Equal(gfx3_wait, sentinel3, 1u);
@@ -722,6 +728,15 @@ const char* ProbeCrossQueueUntrackedFloor(GraphicContext& graphics) {
 			graphics.device.destroySemaphore(timeline_sem);
 		}};
 
+		std::vector<uint32_t> warmup;
+		AppendCsSetupAndDispatch(warmup, code_two, other_buf, 16u);
+		AppendCsSetupAndDispatch(warmup, code_one, other_buf, 16u);
+		gpu.SubmitCompute(0x20u, warmup);
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { renderer.GetCommandScheduler().Finish(); });
+		BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), other_buf, 16u);
+		WriteBackingWord(other_buf, 0u);
+
 		gpu.SendCommand([&] {
 			auto& scheduler = renderer.GetCommandScheduler();
 			scheduler.Current();
@@ -738,7 +753,10 @@ const char* ProbeCrossQueueUntrackedFloor(GraphicContext& graphics) {
 		AppendCsSetupAndDispatch(comp_b1, code_two, label_l, 16u);
 		AppendReleaseMem32(comp_b1, label_m, 1u);
 		gpu.SubmitCompute(0x20u, comp_b1);
-		gpu.WaitForIdle();
+		std::binary_semaphore drained {0};
+		gpu.SendCommand([&] { drained.release(); });
+		Require(drained.try_acquire_for(std::chrono::seconds(5)),
+		        "execute thread did not drain before cross-queue untracked floor gate");
 
 		gate_released = false;
 		gpu.SendCommand([&] {
