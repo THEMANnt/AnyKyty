@@ -282,8 +282,17 @@ void TestHeaps() {
     Require(globalAllocator.context == global->allocator.context && globalAllocator.allocate == global->allocator.allocate
             && globalAllocatorEx.allocator.context == global->allocator.context && globalAllocatorEx.outOfMemoryError == NpOutOfMemory,
         "the global allocator getters write the global heap allocator");
+    NpAllocator* globalPointer = sceNpGlobalHeapGetAllocatorPtr();
+    Require(globalPointer != nullptr && globalPointer->context == global->allocator.context && globalPointer->allocate == global->allocator.allocate,
+        "sceNpGlobalHeapGetAllocatorPtr returns the global heap allocator");
+    UseAllocator(*globalPointer);
     UseAllocator(global->allocator);
     sceNpArchTerm();
+
+    std::array<std::uint32_t, 16> randoms {};
+    for (auto& value : randoms) value = sceNpGetRandom();
+    Require(std::any_of(randoms.begin() + 1, randoms.end(), [&](std::uint32_t value) { return value != randoms[0]; }),
+        "sceNpGetRandom returns varying values");
 
     UseAllocator(sceNpGlobalHeapGetAllocatorExPtr()->allocator);
     sceNpArchTerm();
@@ -1658,6 +1667,18 @@ void TestJid() {
         "a refused jid is cleared");
     Require(sceNpUtilParseJid(&jid, nullptr, buffer, sizeof(buffer), &length) == NpUtilInvalid, "parsing needs text");
     Require(sceNpUtilParseJid(&jid, "a@b", nullptr, 0, nullptr) == NpUtilInvalid, "parsing needs a buffer or a length");
+    errno = 71;
+    Require(sceNpUtilParseJid(&jid, reinterpret_cast<const char*>(0x10), buffer, sizeof(buffer), &length) == NpUtilInvalid && errno == 71,
+        "unreadable jid text is refused and errno is kept");
+    Require(sceNpUtilParseJid(reinterpret_cast<NpJid*>(0x10), "a@b", buffer, sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", reinterpret_cast<char*>(0x10), sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", buffer, sizeof(buffer), reinterpret_cast<std::size_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unwritable jid, buffer or length is refused");
+    alignas(4096) static char pages[8192];
+    std::memcpy(pages + 4090, "user@dom/res", 13);
+    Require(sceNpUtilParseJid(&jid, pages + 4090, buffer, sizeof(buffer), &length) == 0 && Equals(jid.user, "user") && Equals(jid.domain, "dom")
+            && Equals(jid.resource, "res") && length == 13,
+        "jid text across a page boundary is read whole");
 
     NpIdFull npId{};
     std::memset(&npId, 0xCC, sizeof(npId));
