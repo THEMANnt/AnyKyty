@@ -1424,11 +1424,23 @@ void CheckUnsupportedKeys() {
     Require(mac != nullptr);
     ERR_clear_error_nid_postfix();
     Require(X509_sign_nid_postfix(&fixture.certificate, mac, EVP_sha256_nid_postfix()) == 0);
-    Require(ERR_get_error_nid_postfix() == ((13u << 24) | (0xfffu << 12) | 198u));
+    Require(ERR_get_error_nid_postfix() == ((6u << 24) | (0xfffu << 12) | 156u));
     Require(ERR_get_error_nid_postfix() == 0);
     Require(fixture.signature.length == 0 && !fixture.inner.parameter && !fixture.outer.parameter);
     Require(fixture.inner.algorithm == fixture.outer.algorithm);
     EVP_PKEY_free_nid_disambig1_nid_postfix(mac);
+
+    auto* rsa = ReadPrivateKey();
+    const void* const algorithmBefore = fixture.outer.algorithm;
+    Encoding cacheBefore{};
+    std::memcpy(&cacheBefore, fixture.info.encoding, sizeof(cacheBefore));
+    Require(X509_sign_nid_postfix(&fixture.certificate, rsa, EVP_sha512_256_nid_postfix()) == 0);
+    Require(ERR_get_error_nid_postfix() == ((13u << 24) | (0xfffu << 12) | 198u));
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(fixture.signature.length == 0 && !fixture.inner.parameter && !fixture.outer.parameter);
+    Require(fixture.inner.algorithm == algorithmBefore && fixture.outer.algorithm == algorithmBefore);
+    Require(std::memcmp(&cacheBefore, fixture.info.encoding, sizeof(cacheBefore)) == 0);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(rsa);
 }
 
 void CheckCertificateInfoGaps() {
