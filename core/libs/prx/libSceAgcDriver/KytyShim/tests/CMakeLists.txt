@@ -2239,12 +2239,13 @@ target_link_libraries(kyty_shim_bda_guest_miss_tests PRIVATE libzstd_static)
 set_target_properties(kyty_shim_bda_guest_miss_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_host_test_executable(kyty_shim_bda_guest_miss_tests)
 add_dependencies(kyty_shim_bda_guest_miss_tests agc_frame_replay)
-foreach(scenario last_word store_then_read)
+foreach(scenario last_word store_then_read mirror_store)
     add_test(NAME kyty_shim_bda_guest_miss_${scenario}
             COMMAND kyty_shim_bda_guest_miss_tests $<TARGET_FILE:agc_frame_replay> ${scenario})
     set_tests_properties(kyty_shim_bda_guest_miss_${scenario} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_bda_guest_miss_${scenario}: ok")
 endforeach()
+set_tests_properties(kyty_shim_bda_guest_miss_mirror_store PROPERTIES ENVIRONMENT "KYTY_HOST_IMPORT_BUDGET_MB=1")
 add_test_executable(kyty_shim_buffer_bounds_replay_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferBoundsReplay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_buffer_bounds_replay_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
@@ -2291,7 +2292,7 @@ if(WIN32)
     set_property(TEST kyty_shim_buffer_null_range kyty_shim_uniform_scalar_replay kyty_shim_empty_buffer_replay
             kyty_shim_empty_buffer_replay_off kyty_shim_bda_load_forms kyty_shim_packed_buffer_format kyty_shim_formatted_buffer_norm
             kyty_shim_indirect_buffer_stores kyty_shim_indirect_format_loads kyty_shim_loop_guard_marks
-            kyty_shim_bda_pointer_chase kyty_shim_bda_guest_miss_last_word kyty_shim_bda_guest_miss_store_then_read
+            kyty_shim_bda_pointer_chase kyty_shim_bda_guest_miss_last_word kyty_shim_bda_guest_miss_store_then_read kyty_shim_bda_guest_miss_mirror_store
             kyty_shim_buffer_bounds_replay
             kyty_shim_generic_compute_replay
             kyty_shim_bda_submission_sync kyty_shim_indexed_buffer_reads
