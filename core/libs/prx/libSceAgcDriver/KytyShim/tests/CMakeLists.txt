@@ -316,6 +316,15 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_exact_nonfault_readback PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_exact_nonfault_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/PacedIdleSubmit.cpp)
+    add_test_executable(kyty_shim_paced_idle_submit_tests ${CMAKE_CURRENT_SOURCE_DIR}/PacedIdleSubmitMain.cpp)
+    configure_host_test_executable(kyty_shim_paced_idle_submit_tests)
+    target_link_libraries(kyty_shim_paced_idle_submit_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_paced_idle_submit COMMAND kyty_shim_paced_idle_submit_tests)
+    set_tests_properties(kyty_shim_paced_idle_submit PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=1"
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_paced_idle_submit: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
@@ -2431,4 +2440,16 @@ add_test(NAME kyty_shim_wqm_exec_active_lanes COMMAND kyty_shim_wqm_exec_active_
 set_tests_properties(kyty_shim_wqm_exec_active_lanes PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_wqm_exec_active_lanes: ok"
         FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+endif()
+
+if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/CpTargetedWaits.cpp)
+    add_test_executable(kyty_shim_cp_targeted_waits_tests ${CMAKE_CURRENT_SOURCE_DIR}/CpTargetedWaitsMain.cpp)
+    configure_host_test_executable(kyty_shim_cp_targeted_waits_tests)
+    target_link_libraries(kyty_shim_cp_targeted_waits_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_cp_targeted_waits COMMAND kyty_shim_cp_targeted_waits_tests)
+    set_tests_properties(kyty_shim_cp_targeted_waits PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=1"
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_cp_targeted_waits: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
