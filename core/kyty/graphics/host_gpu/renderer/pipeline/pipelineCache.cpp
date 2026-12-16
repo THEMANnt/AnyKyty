@@ -3693,6 +3693,20 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
+	const bool prefer_exact = mode == GraphicsProgramMode::PreferExact && m_has_generic_graphics.load(std::memory_order_relaxed);
+	const auto miss_generation = m_exact_misses.Generation();
+	uint64_t   miss_key        = 0;
+	if (prefer_exact) {
+		const uint32_t          count = tess_active ? 3u : 1u;
+		std::array<uint64_t, 3> vertex_hashes {};
+		for (uint32_t i = 0; i < count; i++) {
+			vertex_hashes[i] = vertex_params[i].hash;
+		}
+		miss_key = ExactPipelineMisses::Key(pixel_active ? pixel_params.hash : 0, std::span(vertex_hashes).first(count));
+		if (m_exact_misses.Known(miss_key)) {
+			mode = GraphicsProgramMode::GenericOnly;
+		}
+	}
 	using ShaderRecompiler::IR::PushData;
 	if (ahead != nullptr) {
 #if defined(ANYPS5_KYTY)
@@ -3727,7 +3741,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 					}
 				}
 			};
-			resolve_stages(false);
+			resolve_stages(mode == GraphicsProgramMode::GenericOnly);
 			if (!ahead->reads.Failed()) {
 				const uint32_t vertex_count = tess_active ? 3u : 1u;
 				bool           any_generic  = pixel_module != nullptr && pixel_module->info.bindings.generic_graphics;
@@ -3738,6 +3752,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 					if (vertex_exact[i]) any_exact = true;
 				}
 				if (any_generic && any_exact) {
+					if (prefer_exact) m_exact_misses.Record(miss_key, miss_generation);
 					ahead->reads.RestoreCheckpoint(reads_cp);
 					for (uint32_t s = saved_stages; s < ahead->stages; ++s) {
 						ahead->held_plans[s].reset();
@@ -3826,6 +3841,10 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 			    return v.stage.module != nullptr && v.stage.module->info.bindings.generic_graphics;
 		    });
 		if (any_generic) {
+			if (prefer_exact && (pixel_exact || std::ranges::any_of(std::span(vertex_exact).first(vertex_count),
+			                                                        std::identity {}))) {
+				m_exact_misses.Record(miss_key, miss_generation);
+			}
 			if (pixel_exact) {
 				auto push_data_cursor = PushData::GraphicsStageCursor(ShaderType::Pixel);
 				const auto* pixel_module =
@@ -5397,6 +5416,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				m_async_released_graphics.erase(job.key);
 				if (ready) {
 					m_async_ready.try_emplace(job.key, pipeline);
+					NoteGraphicsPipelineReady(job.stages);
 					m_cached_ready_graphics.insert(job.key);
 				} else {
 					m_claimed_graphics.erase(job.key);
@@ -5525,6 +5545,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			} else {
 				if (created) {
 					m_async_ready.try_emplace(job.key, pipeline);
+					NoteGraphicsPipelineReady(job.stages);
 				} else {
 					m_async_failed_graphics.insert(job.key);
 				}
@@ -6266,6 +6287,37 @@ PipelineCache::Pipeline* PipelineCache::TryReadyExactGraphicsPipeline(const Comm
 	return GetGraphicsPipelineImpl(command, state, targets, false, false, GraphicsReadyMode::ReadyNonBlocking, {});
 }
 
+uint64_t PipelineCache::ExactMissKey(const DrawRenderState& state) {
+	std::array<uint64_t, 3> vertex {};
+	const auto              stages = state.VertexStages();
+	for (size_t i = 0; i < stages.size(); i++) {
+		vertex[i] = stages[i].stage.module != nullptr ? stages[i].stage.module->info.shader_hash : 0;
+	}
+	const auto* pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+	return ExactPipelineMisses::Key(pixel != nullptr ? pixel->info.shader_hash : 0,
+	                                std::span(vertex).first(stages.size()));
+}
+
+bool PipelineCache::KnownExactPipelineMiss(const DrawRenderState& state) const {
+	return !m_exact_misses.Empty() && m_exact_misses.Known(ExactMissKey(state));
+}
+
+void PipelineCache::NoteExactPipelineMiss(const DrawRenderState& state, uint64_t generation) {
+	m_exact_misses.Record(ExactMissKey(state), generation);
+}
+
+void PipelineCache::NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) noexcept {
+	if (m_exact_misses.Empty()) {
+		return;
+	}
+	for (const auto* stage: stages) {
+		if (stage != nullptr && stage->info.bindings.generic_graphics) {
+			return;
+		}
+	}
+	m_exact_misses.Invalidate();
+}
+
 bool PipelineCache::HasGenericGraphicsFallback(const DrawRenderState& state) {
 	if (!m_has_generic_graphics.load(std::memory_order_relaxed)) {
 		return false;
@@ -6561,6 +6613,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 			created.stored           = true;
 			created.cache_restorable = true;
 			auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+			NoteGraphicsPipelineReady(stages);
 			m_last_graphics_key      = key;
 			m_last_graphics_pipeline = &ready;
 			NoteUse(ready, stages);
@@ -6627,6 +6680,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 				}
 #endif
 				auto& ready              = m_graphics_pipelines.insert(std::move(node)).position->second;
+				NoteGraphicsPipelineReady(stages);
 				m_last_graphics_key      = key;
 				m_last_graphics_pipeline = &ready;
 				if (!ready.stored) {
@@ -6741,6 +6795,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 						lock.unlock();
 						m_async_created_now.fetch_add(1, std::memory_order_relaxed);
 						auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+						NoteGraphicsPipelineReady(stages);
 						m_last_graphics_key      = key;
 						m_last_graphics_pipeline = &ready;
 						StorePipeline(key);
@@ -6865,6 +6920,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 	NoteCreatedPipeline(started);
 	NoteUse(pipeline, stages);
 	NoteFloatModes(pipeline, key, command.GetShaders());
+	NoteGraphicsPipelineReady(stages);
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &pipeline;
 
@@ -7036,6 +7092,7 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	created.stored           = true;
 	created.cache_restorable = true;
 	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+	NoteGraphicsPipelineReady(stages);
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &ready;
 	if (!released) StorePipeline(key);
@@ -7074,6 +7131,7 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 	}
 	m_libraries->QueueOptimized(created, key, stages);
 	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+	NoteGraphicsPipelineReady(stages);
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &ready;
 	StorePipeline(key);

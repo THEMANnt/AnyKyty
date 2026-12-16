@@ -2034,10 +2034,11 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 			}
 		}
 		if (!template_ready) {
-			m_prepared_graphics_pipeline =
-			    m_context.GetPipelineCache().TryReadyExactGraphicsPipeline(buffer, state, *m_draw_targets);
-			if (m_prepared_graphics_pipeline == nullptr &&
-			    m_context.GetPipelineCache().HasGenericGraphicsFallback(state)) {
+			auto&      cache      = m_context.GetPipelineCache();
+			const auto generation = cache.ExactMissGeneration();
+			m_prepared_graphics_pipeline = cache.TryReadyExactGraphicsPipeline(buffer, state, *m_draw_targets);
+			if (m_prepared_graphics_pipeline == nullptr && cache.HasGenericGraphicsFallback(state)) {
+				cache.NoteExactPipelineMiss(state, generation);
 				const auto topology = state.topology;
 				const auto restart = state.primitive_restart_enable;
 				const auto offsets = state.indirect_offsets;

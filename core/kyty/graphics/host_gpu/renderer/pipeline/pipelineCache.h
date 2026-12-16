@@ -11,6 +11,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/exactPipelineMisses.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineWaitCause.h"
 #include "graphics/host_gpu/renderer/pipeline/foregroundCompile.h"
@@ -729,6 +730,10 @@ public:
 	[[nodiscard]] bool HasGenericGraphicsModules() const noexcept {
 		return m_has_generic_graphics.load(std::memory_order_relaxed);
 	}
+	[[nodiscard]] uint64_t ExactMissGeneration() const noexcept { return m_exact_misses.Generation(); }
+	[[nodiscard]] static uint64_t ExactMissKey(const DrawRenderState& state);
+	[[nodiscard]] bool KnownExactPipelineMiss(const DrawRenderState& state) const;
+	void NoteExactPipelineMiss(const DrawRenderState& state, uint64_t generation);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
 	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
@@ -949,6 +954,7 @@ private:
 	std::unordered_set<uint64_t>           m_generic_unbound_logged KYTY_GUARDED_BY(m_program_lock);
 	std::unordered_set<GenericStageKey, GenericStageKeyHash> m_generic_graphics_stages KYTY_GUARDED_BY(m_program_lock);
 	std::atomic_bool                       m_has_generic_graphics {false};
+	ExactPipelineMisses                    m_exact_misses;
 	bool                                   m_queue_only KYTY_GUARDED_BY(m_program_lock)      = false;
 	bool                                   m_queued KYTY_GUARDED_BY(m_program_lock)          = false;
 	vk::PipelineCache             m_driver_cache = nullptr;
@@ -1027,6 +1033,7 @@ private:
 	Pipeline* GetGraphicsPipelineImpl(const CommandBuffer& command, const DrawRenderState& state,
 	                                  const DrawTargets& targets, bool allow_async, bool native_bindings,
 	                                  GraphicsReadyMode ready_mode, MeshLayerWindow layer_window);
+	void NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) noexcept;
 	bool ResolveGraphicsPrograms(const HW::Context& context, const HW::UserConfig& user_config,
 	                             const HW::Shader& shaders, DrawRenderState& state,
 	                             ProgramResolution* ahead, GraphicsProgramMode mode = GraphicsProgramMode::PreferExact);

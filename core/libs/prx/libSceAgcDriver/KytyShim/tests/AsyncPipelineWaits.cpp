@@ -2349,6 +2349,15 @@ void ReadyNonBlockingSkipsLibraryLinkOnMiss() {
 		          g_startup_gate.graphics_link_lookups == 0u,
 		      "repeated ReadyNonBlocking lookup must not re-probe or link libraries");
 	}
+	Check(!cache.KnownExactPipelineMiss(state), "an exact pipeline miss must not be known before a draw records it");
+	cache.NoteExactPipelineMiss(state, cache.ExactMissGeneration());
+	Check(cache.KnownExactPipelineMiss(state), "a recorded exact pipeline miss must be known to the next draws");
+	g_startup_gate.graphics_probe = StartupGate::GraphicsProbe::Native;
+	auto* built = cache.GetGraphicsPipeline(scheduler.Current(), state, targets);
+	Check(built != nullptr, "the exact pipeline must build outside the ready-only lookup");
+	Check(!cache.KnownExactPipelineMiss(state), "an exact pipeline entering the cache must drop the recorded miss");
+	Check(cache.TryReadyExactGraphicsPipeline(scheduler.Current(), state, targets) == built,
+	      "once the exact pipeline is in the cache, the ready-only lookup must return it");
 	scheduler.Finish();
 }
 

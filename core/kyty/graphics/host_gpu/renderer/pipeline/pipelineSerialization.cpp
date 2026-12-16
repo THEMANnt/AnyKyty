@@ -990,6 +990,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		m_program_cache.clear();
 		m_generic_graphics_stages.clear();
 		m_has_generic_graphics.store(false, std::memory_order_relaxed);
+		m_exact_misses.Clear();
 		m_table_programs.clear();
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
@@ -1106,6 +1107,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		m_program_cache.clear();
 		m_generic_graphics_stages.clear();
 		m_has_generic_graphics.store(false, std::memory_order_relaxed);
+		m_exact_misses.Clear();
 		m_table_programs.clear();
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
@@ -1275,6 +1277,7 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 		}
 		case StoreRecordKind::GraphicsPipeline: {
 			m_graphics_pipelines.try_emplace(record.pipeline);
+			m_exact_misses.Invalidate();
 			break;
 		}
 		case StoreRecordKind::NativeGraphicsPipeline: {
