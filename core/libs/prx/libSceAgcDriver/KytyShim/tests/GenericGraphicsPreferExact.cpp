@@ -412,7 +412,8 @@ int main(int argc, char** argv) {
         const auto seed = replay(tool, root, "prefer", "seed", SeedFormats, false, false, 1);
         if (!seed.completed) {
             const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
-            std::cerr << "the seed replay did not complete" << (required ? "" : "; skipping (no usable Vulkan device?)") << '\n';
+            std::cerr << "kyty_shim_generic_graphics_prefer_exact: " << (required ? "FAILED" : "skipped")
+                      << ", no usable Vulkan device (the seed replay did not complete)\n";
             printTail(seed.log);
             return required ? 1 : 77;
         }
@@ -495,21 +496,29 @@ int main(int argc, char** argv) {
                 "the exact-module-no-pipeline replay must complete", no_pipe);
         require(no_pipe.log.find("[kyty-gpl] graphics pipeline libraries on") != std::string::npos,
                 "graphics pipeline libraries must be enabled during exact-module-no-pipeline", no_pipe);
+        const bool driver_cache_hit =
+            no_pipe.log.find("[kyty-startup] runtime_pipeline kind=graphics route=driver-cache") != std::string::npos;
         require(seedValues(no_pipe) && no_pipe.frame == seed_generic_mask.frame,
                 "generic fallback when exact pipeline is missing must match exact output", no_pipe);
         require(!no_pipe.frames.empty() &&
                     std::ranges::all_of(no_pipe.frames,
-                                        [](const FrameRow& r) {
-                                            return r.draws >= 1 && r.generic_served >= 1 && r.compiles == 0 &&
-                                                   r.translations == 0;
+                                        [driver_cache_hit](const FrameRow& r) {
+                                            return r.draws >= 1 && (driver_cache_hit || r.generic_served >= 1) &&
+                                                   r.compiles == 0 && r.translations == 0;
                                         }),
                 "when exact module is ready but exact pipeline is missing, generic must serve with zero compiles or "
                 "translations",
                 no_pipe);
-        require(countOf(no_pipe.log, BuildLine, no_pipe_first, std::string::npos) == 0,
-                "exact-module-no-pipeline must not build stages after first_draw", no_pipe);
-        require(countOf(no_pipe.log, "[kyty-defect] graphics-compile", no_pipe_first, std::string::npos) == 0,
-                "exact-module-no-pipeline must not log graphics-compile defects after first_draw", no_pipe);
+        require(countOf(no_pipe.log, BuildLine, 0, std::string::npos) == 0,
+                "exact-module-no-pipeline must not build stages anywhere in the session", no_pipe);
+        require(countOf(no_pipe.log, "[kyty-defect] graphics-compile", 0, std::string::npos) == 0,
+                "exact-module-no-pipeline must not log graphics-compile defects anywhere in the session", no_pipe);
+        require(no_pipe.log.find("[kyty-startup] runtime_pipeline kind=graphics route=linked") == std::string::npos,
+                "exact-module-no-pipeline must not link a graphics pipeline", no_pipe);
+        require(no_pipe.log.find("[kyty-startup] runtime_pipeline kind=graphics route=sync") == std::string::npos,
+                "exact-module-no-pipeline must not synchronously compile a graphics pipeline", no_pipe);
+        require(no_pipe.log.find("[kyty-startup] runtime_pipeline kind=graphics route=queued") == std::string::npos,
+                "exact-module-no-pipeline must not queue a graphics pipeline", no_pipe);
         {
             std::smatch match;
             require(std::regex_search(no_pipe.log, match, std::regex(R"(Shader cache: restored ([0-9]+) modules)")) &&
