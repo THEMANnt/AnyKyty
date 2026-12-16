@@ -30,11 +30,12 @@ namespace {
 constexpr std::size_t kSemaChunkBits = 8;
 constexpr std::size_t kSemaChunkSize = std::size_t{1} << kSemaChunkBits;
 constexpr std::size_t kSemaChunkMask = kSemaChunkSize - 1;
-constexpr std::size_t kSemaMaxChunks = 256;
+constexpr std::size_t kSemaMaxChunks = 4096;
 constexpr std::size_t kSemaMaxSlots = kSemaChunkSize * kSemaMaxChunks;
-constexpr unsigned kSemaIndexBits = 16;
+constexpr unsigned kSemaIndexBits = 20;
 constexpr std::uintptr_t kSemaIndexMask = (std::uintptr_t{1} << kSemaIndexBits) - 1;
-constexpr std::uint64_t kSemaMaxLiveGeneration = (std::uint64_t{1} << 48) - 3;
+constexpr std::uint64_t kSemaMaxLiveGeneration = (std::uint64_t{1} << 44) - 3;
+static_assert(kSemaMaxSlots == (std::size_t{1} << kSemaIndexBits));
 
 struct alignas(64) SemaSlot {
  std::atomic<std::uint64_t> generation{0};
