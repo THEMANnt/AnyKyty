@@ -78,6 +78,14 @@ Pass the printed outputs to `cmake --build build --target <outputs...>`, then ru
 `ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
 produce no build outputs. A regular expression that matches no tests is an error.
 
+Run `python3 tools/select_tests.py references sceAudioInGetGain` to find whole-word matches in tracked
+`core/**/tests/**/*.cpp` files, including shared guest tests. Add `--graph test-graph.json` to list the
+executable outputs whose saved inputs contain each file and the test names using those outputs.
+`executables: null` means no graph was supplied. An empty list means no matching executable was recorded.
+Check that the graph matches the revision and build configuration. Comments and strings can match,
+a shared executable can run different modes, and a missing reference does not rule out indirect calls.
+Inspect the lines and confirm the candidate names and fixtures with CTest before choosing a focused run.
+
 Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
 its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
 the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
@@ -90,6 +98,12 @@ Use repository-relative Git paths with forward slashes. Review unmatched paths a
 and check the graph's configuration and age. An exact input match does not establish behavioral coverage.
 
 [`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
+
+## Pinned CTest result bundles
+
+Use [`tools/ctest_bundle.py`](../../tools/ctest_bundle.py) to collect a CTest invocation's original JUnit and text reports. Run `prepare` from the checkout before testing and give each invocation a fresh directory outside the build cache. Direct CTest's `--output-junit` and `--output-log` to `ctest.xml` and `ctest.log` in that directory. Call `finish --directory <dir> --outcome <success|failure|skipped|cancelled>` with the actual step outcome. Keep CTest's exit status independently.
+
+`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports.
 
 ## Requirements
 
@@ -114,7 +128,7 @@ The Release workflow builds the web converter and the Linux and Windows librarie
 
 Pages downloads the converter and both library archives from one release selected through GitHub's latest-release API. `release.json` records the same tag and commit. Missing, corrupt or mismatched assets fail the Pages job before deployment. Releases made before the web asset was added need a new release; Pages does not combine them with a converter built from `main`.
 
-Changes to the converter or its frontend reach Pages through a release. Progress reports still come from `main`. For local development, build `relinker_web` with Emscripten and run `python3 tools/test_web.py --build build-wasm`. To stage a complete published release without compiling, run `python3 tools/build_web.py --build build-web-release --release`. Release staging replaces the selected build directory's `web/` directory. `--libraries` is an alias for `--release`.
+Changes to the converter or its frontend reach Pages through a release. Progress reports still come from `main`. For local development, build `relinker_web` with Emscripten and run `python3 tools/test_web.py --build build-wasm`. To stage a complete published release without compiling, run `python3 tools/build_web.py --build build-web-release --release`. Release staging replaces the selected build directory's `web/` directory. `--libraries` is an alias for `--release`. Use a separate `--build` directory for each concurrent staging run.
 
 Run this command from a Git checkout that contains the commit recorded in the release's converter ZIP. If a shallow checkout is missing that commit, fetch the matching release tag from the upstream repository first.
 
@@ -225,6 +239,18 @@ GCC and Clang compile libc with `-ffp-contract=off` whatever the target CPU. Too
 GCC compiles the project's own sources, but not those under `3rdparty/`, with `-fzero-init-padding-bits=all` when it accepts the option. Since GCC 15, `T value{}` no longer zeroes the padding of every structure, so copying such a structure into guest memory would expose host stack bytes to the guest.
 
 The [Sanitizers workflow](../../.github/workflows/sanitizers.yml) builds the full runtime on Ubuntu with `-DANYPS5_ENABLE_ASAN=ON` and UBSan (`-fsanitize=undefined -fno-sanitize=vptr`) nightly at 03:41 UTC, runs every test and can be started manually with `workflow_dispatch`. It builds only the `F16ToF32Unpack`, `F64FmaSubnormals` and `RegistrationPrepareShutdown` AGC execution tests, like the Windows MSYS2 workflow. A test that fails because of the sanitizers themselves, or because of a bug whose fix is still open, is listed with the reason in [sanitizer-known-failures.txt](../../.github/sanitizer-known-failures.txt), one test per line with its sanitizers and the reason. The job summary, written by `tools/sanitizer_report.py`, separates unexpected failures from known ones and names listed tests that passed or did not run, so their entries can be removed. To repeat a run locally, set `ASAN_OPTIONS=detect_leaks=0:protect_shadow_gap=0` and `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`, so that undefined behavior fails the test.
+
+Generate a UTF-8 JSON report for each run using the same sanitizer options, test selection and known-failure list. For example, use these commands in Bash with the nightly CTest XML files:
+
+```sh
+python tools/sanitizer_report.py previous.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json > previous.json
+python tools/sanitizer_report.py current.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json > current.json
+python tools/compare_sanitizer_runs.py previous.json current.json
+```
+
+The producer writes JSON even when it exits 1 for unexpected failures. The comparison groups results by test name and prints Markdown. Use `--json` for structured output with format version 1. Previously failing tests that pass, skip, or disappear are shown separately. A changed diagnostic for a test that remains unexpectedly failing is grouped with persistent failures.
+
+The comparison exits 1 if a test is newly unexpected, including when a failing test loses its known-failure exemption. It exits 0 when there are no newly unexpected tests and 2 for invalid or unreadable input. Use `sanitizer_report.py` to check for any unexpected failure in a single run.
 
 Generate a UTF-8 JSON report for each run using the same sanitizer options, test selection and known-failure list. For example, use these commands in Bash with the nightly CTest XML files:
 
@@ -637,6 +663,31 @@ On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build 
 
 - `tools/build_changed_guest_tests.py <build_dir> [changed_paths] [--output-log FILE]` builds and runs the changed guest and host-only `core/libs` tests.
 - `tools/build_mingw_host_only_tests.py <build_dir> [changed_paths] [--list-only]` builds the `core/libs` test executables that do not link guest libc. `--list-only` prints them without building.
+
+## CTest bundle comparison
+
+[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Point each directory at its collected `manifest.json` and allowlisted `ctest.xml` and `ctest.log`, rather than the publisher's prepared directory. The reader makes no network requests and runs no tests or commands from the reports.
+
+```sh
+python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle
+python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle --json
+```
+
+`--expect-baseline-head` and `--expect-candidate-head` can be supplied together with full Git commit IDs. These refer to the manifest's actual checked-out source heads, which can differ from its PR, event and workflow SHAs. The requested identities must be recorded consistently with a clean, unchanged source. Without expected heads the report shows the bundle's recorded identities and their verification gaps.
+
+The reader checks the original report sizes and SHA-256 hashes before parsing available evidence. Missing or omitted reports remain gaps; malformed inputs, changed report bytes and failed expected-head checks return 2. Exit 0 means an observation report was produced, including any failures, skips or unknowns. It is not a test gate result.
+
+The report lists observed per-case outcomes, added and missing names, diagnostic and output changes, provenance differences and unavailable context. Original report hashes identify the file bytes; parsed-case fingerprints describe the retained XML content. Equal names or diagnostic fingerprints do not prove equal test semantics or the same failure cause. Different selections leave unobserved cases, not passing tests. The producer does not pin per-test commands, effective environments, fixture plans or runtime binaries, and repeated CTest runs can retain only their final JUnit result. These limits remain visible; the reader does not exonerate failures or change existing gates.
+
+In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content changes. `case_equal` compares the
+retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
+outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
+fingerprint comparisons are null when the case was observed on only one side. The text report shows up to 50
+noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps.
+Candidate failures and errors come first, with changed or newly observed outcomes before unchanged ones.
+Other state changes follow, then remaining observations. Names break ties. This order does not establish
+a regression when the contexts differ. Use
+`--json` for the full lists, including unchanged passing cases.
 
 ## Checker scripts
 
