@@ -80,7 +80,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::vector<Codegen::TrampolineSite> trampolines;
     std::optional<std::vector<Domain::CodeRange>> dataTables;
     std::vector<Domain::CodeRange> tables;
-    {
+    if (options.ToIntel) {
         Relinker::ElfReader reader(std::move(sourceBytes));
         const auto segments = reader.ReadProgramHeaders();
         std::vector<Relinker::UnusedNidFilter::StrictCodeRegion> functions;
@@ -97,16 +97,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             functions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
         }
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
-        if (options.ToIntel) dataTables = tables;
+        dataTables = tables;
         auto loweredData = tables;
-        if (options.ToIntel)
-            for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
+        for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : functions)
                 if (function.End > function.Begin) unwindRanges.push_back({function.Begin, function.End});
-        const auto loweringTarget = options.ToIntel ? Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx) : Codegen::Amd64OnlyTarget::FlushOnly;
-        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos, options.ToRosettaReportHostFeatures)->Convert(reader.TakeBytes(), segments, loweredData, unwindRanges);
+        auto converted = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos, options.ToRosettaReportHostFeatures)->Convert(reader.TakeBytes(), segments, loweredData, unwindRanges);
         sourceBytes = std::move(converted.Bytes);
         trampolines = std::move(converted.Trampolines);
         GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.Reports = converted.Reports, .Trampolines = trampolines});
