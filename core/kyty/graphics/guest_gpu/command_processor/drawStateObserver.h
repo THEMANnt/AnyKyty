@@ -77,6 +77,7 @@ public:
 			case Pm4::IT_EVENT_WRITE:
 			case Pm4::IT_WRITE_DATA:
 			case Pm4::IT_PFP_SYNC_ME:
+			case Pm4::IT_PRIME_UTCL2:
 			case Pm4::IT_INDIRECT_BUFFER:
 			case Pm4::IT_COPY_DATA:
 			case Pm4::IT_DMA_DATA: return;

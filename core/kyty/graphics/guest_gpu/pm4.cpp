@@ -63,6 +63,7 @@ constexpr auto MakeOpcodeNames() {
 	names[IT_DMA_DATA]                  = "IT_DMA_DATA";
 	names[IT_ACQUIRE_MEM]               = "IT_ACQUIRE_MEM";
 	names[IT_REWIND]                    = "IT_REWIND";
+	names[IT_PRIME_UTCL2]               = "IT_PRIME_UTCL2";
 	names[IT_SET_SH_REG_INDIRECT]       = "IT_SET_SH_REG_INDIRECT";
 	names[IT_SET_UCONFIG_REG_INDIRECT]  = "IT_SET_UCONFIG_REG_INDIRECT";
 	names[IT_SET_CONFIG_REG]            = "IT_SET_CONFIG_REG";

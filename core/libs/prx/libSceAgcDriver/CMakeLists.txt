@@ -107,6 +107,11 @@ if(BUILD_TESTING)
     set_target_properties(kyty_shim_system_content_tests PROPERTIES CXX_EXTENSIONS OFF)
     add_test(NAME kyty_shim_system_content COMMAND kyty_shim_system_content_tests)
     set_tests_properties(kyty_shim_system_content PROPERTIES TIMEOUT 20)
+    add_test_executable(kyty_shim_pm4_prime_utcl2_tests KytyShim/tests/Pm4PrimeUtcl2.cpp)
+    target_link_libraries(kyty_shim_pm4_prime_utcl2_tests PRIVATE Kyty::gpu libc)
+    set_target_properties(kyty_shim_pm4_prime_utcl2_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME kyty_shim_pm4_prime_utcl2 COMMAND kyty_shim_pm4_prime_utcl2_tests)
+    set_tests_properties(kyty_shim_pm4_prime_utcl2 PROPERTIES TIMEOUT 20)
     endif()
     add_test_executable(kyty_variant_bench KytyShim/tools/VariantBench.cpp KytyShim/tools/ShaderDryRun.cpp
             KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp ${CMAKE_SOURCE_DIR}/tools/precache/ComputePrepare.cpp
