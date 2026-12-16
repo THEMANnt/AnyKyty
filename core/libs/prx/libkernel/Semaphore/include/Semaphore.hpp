@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <string>
 
@@ -91,15 +90,16 @@ struct KernelSemaPrivate {
         }
     };
 
+    KernelSemaPrivate() = default;
     KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo);
 
     std::mutex mutex;
     TimedWait::Condition condition;
     std::string name;
-    std::int32_t tokenCount;
-    std::int32_t initCount;
-    std::int32_t maxCount;
-    bool isFifo;
+    std::int32_t tokenCount = 0;
+    std::int32_t initCount = 0;
+    std::int32_t maxCount = 0;
+    bool isFifo = false;
     bool priorityQueue = false;
     bool deleted = false;
     std::int32_t waiterCount = 0;
@@ -107,7 +107,7 @@ struct KernelSemaPrivate {
     std::uint64_t cancelGeneration = 0;
 };
 
-std::shared_ptr<KernelSemaPrivate> KernelSemaObjectForTests_nid_no_patch(KernelSema handle);
+KernelSemaPrivate* KernelSemaObjectForTests_nid_no_patch(KernelSema handle);
 
 extern "C" {
 
