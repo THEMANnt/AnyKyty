@@ -90,21 +90,24 @@ struct KernelSemaPrivate {
         }
     };
 
+    KernelSemaPrivate() = default;
     KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo);
 
     std::mutex mutex;
     TimedWait::Condition condition;
     std::string name;
-    std::int32_t tokenCount;
-    std::int32_t initCount;
-    std::int32_t maxCount;
-    bool isFifo;
+    std::int32_t tokenCount = 0;
+    std::int32_t initCount = 0;
+    std::int32_t maxCount = 0;
+    bool isFifo = false;
     bool priorityQueue = false;
     bool deleted = false;
     std::int32_t waiterCount = 0;
     WaiterQueue queue;
     std::uint64_t cancelGeneration = 0;
 };
+
+KernelSemaPrivate* KernelSemaObjectForTests_nid_no_patch(KernelSema handle);
 
 extern "C" {
 
