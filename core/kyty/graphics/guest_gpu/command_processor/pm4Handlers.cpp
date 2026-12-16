@@ -514,6 +514,12 @@ KYTY_CP_OP_PARSER(CpOpPfpSyncMe) {
 	return 1;
 }
 
+KYTY_CP_OP_PARSER(CpOpPrimeUtcl2) {
+	KYTY_PROFILER_FUNCTION();
+
+	return KYTY_PM4_LEN(cmd_id) - 1;
+}
+
 KYTY_CP_OP_PARSER(CpOpRewind) {
 	KYTY_PROFILER_FUNCTION();
 
