@@ -4,15 +4,17 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <memory>
-
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 KernelSemaPrivate::KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo)
  : name(std::move(name)), tokenCount(initCount), initCount(initCount), maxCount(maxCount), isFifo(isFifo) {
@@ -21,6 +23,83 @@ KernelSemaPrivate::KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCou
 static bool TraceSync() {
  static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr;
  return enabled;
+}
+
+namespace {
+
+constexpr std::size_t kSemaChunkBits = 8;
+constexpr std::size_t kSemaChunkSize = std::size_t{1} << kSemaChunkBits;
+constexpr std::size_t kSemaChunkMask = kSemaChunkSize - 1;
+constexpr std::size_t kSemaMaxChunks = 4096;
+constexpr std::size_t kSemaMaxSlots = kSemaChunkSize * kSemaMaxChunks;
+constexpr unsigned kSemaIndexBits = 20;
+constexpr std::uintptr_t kSemaIndexMask = (std::uintptr_t{1} << kSemaIndexBits) - 1;
+constexpr std::uint64_t kSemaMaxLiveGeneration = (std::uint64_t{1} << 44) - 3;
+static_assert(kSemaMaxSlots == (std::size_t{1} << kSemaIndexBits));
+
+struct alignas(64) SemaSlot {
+ std::atomic<std::uint64_t> generation{0};
+ KernelSemaPrivate sema;
+};
+
+std::array<std::atomic<SemaSlot*>, kSemaMaxChunks> g_semaChunks{};
+std::mutex g_semaAllocMutex;
+std::vector<std::uint32_t> g_freeSemaSlots;
+std::uint32_t g_nextSemaSlot = 0;
+
+KernelSema MakeSemaHandle(std::uint32_t index, std::uint64_t generation) noexcept {
+ return reinterpret_cast<KernelSema>((static_cast<std::uintptr_t>(generation) << kSemaIndexBits) | index);
+}
+
+SemaSlot* LookupSemaSlot(KernelSema handle, std::uint64_t& outGeneration) noexcept {
+ const auto raw = reinterpret_cast<std::uintptr_t>(handle);
+ const auto generation = static_cast<std::uint64_t>(raw >> kSemaIndexBits);
+ if ((generation & 1u) == 0) return nullptr;
+ const auto index = static_cast<std::size_t>(raw & kSemaIndexMask);
+ if (index >= kSemaMaxSlots) return nullptr;
+ auto* const chunk = g_semaChunks[index >> kSemaChunkBits].load(std::memory_order_acquire);
+ if (chunk == nullptr) return nullptr;
+ auto* const slot = &chunk[index & kSemaChunkMask];
+ if (slot->generation.load(std::memory_order_acquire) != generation) return nullptr;
+ outGeneration = generation;
+ return slot;
+}
+
+bool AllocateSemaSlot(std::uint32_t& outIndex, SemaSlot*& outSlot) {
+ std::lock_guard<std::mutex> lock(g_semaAllocMutex);
+ if (!g_freeSemaSlots.empty()) {
+  outIndex = g_freeSemaSlots.back();
+  g_freeSemaSlots.pop_back();
+  auto* const chunk = g_semaChunks[outIndex >> kSemaChunkBits].load(std::memory_order_relaxed);
+  outSlot = &chunk[outIndex & kSemaChunkMask];
+  return true;
+ }
+ if (g_nextSemaSlot >= kSemaMaxSlots) return false;
+ const auto index = g_nextSemaSlot;
+ const auto chunkIndex = static_cast<std::size_t>(index >> kSemaChunkBits);
+ auto* chunk = g_semaChunks[chunkIndex].load(std::memory_order_relaxed);
+ if (chunk == nullptr) {
+  chunk = new SemaSlot[kSemaChunkSize]();
+  g_semaChunks[chunkIndex].store(chunk, std::memory_order_release);
+ }
+ ++g_nextSemaSlot;
+ outIndex = index;
+ outSlot = &chunk[index & kSemaChunkMask];
+ return true;
+}
+
+void RecycleSemaSlot(std::uint32_t index, std::uint64_t retiredGeneration) {
+ if (retiredGeneration >= kSemaMaxLiveGeneration) return;
+ std::lock_guard<std::mutex> lock(g_semaAllocMutex);
+ g_freeSemaSlots.push_back(index);
+}
+
+}
+
+KernelSemaPrivate* KernelSemaObjectForTests_nid_no_patch(KernelSema handle) {
+ std::uint64_t generation = 0;
+ SemaSlot* const slot = LookupSemaSlot(handle, generation);
+ return slot == nullptr ? nullptr : &slot->sema;
 }
 
 extern "C" {
@@ -42,11 +121,39 @@ int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t at
    if (error != 63) return SceKernelError(error);
    if (capacity == maximum) return SCE_KERNEL_ERROR_ENOMEM;
   }
-  auto semaphore = std::make_unique<KernelSemaPrivate>(init, max, nameCopy, (attr & 3u) == 1u);
-  semaphore->priorityQueue = (attr & 3u) == 2u;
-  const KernelSema handle = semaphore.get();
-  if (!GuestCopyOut_nid_no_patch(sem, &handle, sizeof(handle))) return SCE_KERNEL_ERROR_EFAULT;
-  semaphore.release();
+  std::uint32_t index = 0;
+  SemaSlot* slot = nullptr;
+  if (!AllocateSemaSlot(index, slot)) {
+   return SCE_KERNEL_ERROR_ENOMEM;
+  }
+  std::uint64_t liveGeneration = 0;
+  {
+   std::lock_guard<std::mutex> lock(slot->sema.mutex);
+   slot->sema.name = nameCopy;
+   slot->sema.tokenCount = init;
+   slot->sema.initCount = init;
+   slot->sema.maxCount = max;
+   slot->sema.isFifo = (attr & 3u) == 1u;
+   slot->sema.priorityQueue = (attr & 3u) == 2u;
+   slot->sema.deleted = false;
+   slot->sema.waiterCount = 0;
+   slot->sema.queue.clear();
+   slot->sema.cancelGeneration = 0;
+   liveGeneration = slot->generation.load(std::memory_order_relaxed) + 1;
+   slot->generation.store(liveGeneration, std::memory_order_release);
+  }
+  KernelSema handle = MakeSemaHandle(index, liveGeneration);
+  if (!GuestCopyOut_nid_no_patch(sem, &handle, sizeof(handle))) {
+   const std::uint64_t retiredGeneration = liveGeneration + 1;
+   {
+    std::lock_guard<std::mutex> lock(slot->sema.mutex);
+    if (slot->generation.load(std::memory_order_relaxed) == liveGeneration) {
+     slot->generation.store(retiredGeneration, std::memory_order_release);
+    }
+   }
+   RecycleSemaSlot(index, retiredGeneration);
+   return SCE_KERNEL_ERROR_EFAULT;
+  }
   if (TraceSync()) std::fprintf(stderr, "[sema] create %p '%s' attr=0x%x init=%d max=%d\n", static_cast<void*>(handle), nameCopy.c_str(), attr, init, max);
  } catch (const std::bad_alloc&) {
   return SCE_KERNEL_ERROR_ENOMEM;
@@ -54,15 +161,21 @@ int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t at
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelPollSema(KernelSema sem, int need) {
- if (sem == nullptr) {
+int APS5_VABI sceKernelPollSema(KernelSema handle, int need) {
+ std::uint64_t slotGeneration = 0;
+ SemaSlot* const slot = LookupSemaSlot(handle, slotGeneration);
+ if (slot == nullptr) {
+  return SCE_KERNEL_ERROR_ESRCH;
+ }
+
+ KernelSemaPrivate* const sem = &slot->sema;
+ std::lock_guard<std::mutex> lock(sem->mutex);
+ if (slot->generation.load(std::memory_order_relaxed) != slotGeneration) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
  if (need <= 0 || need > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
-
- std::lock_guard<std::mutex> lock(sem->mutex);
  if (sem->tokenCount < need) {
   return SCE_KERNEL_ERROR_EBUSY;
  }
@@ -70,21 +183,28 @@ int APS5_VABI sceKernelPollSema(KernelSema sem, int need) {
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
- if (sem == nullptr) {
+int APS5_VABI sceKernelSignalSema(KernelSema handle, int count) {
+ std::uint64_t slotGeneration = 0;
+ SemaSlot* const slot = LookupSemaSlot(handle, slotGeneration);
+ if (slot == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
  if (count <= 0) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
 
+ KernelSemaPrivate* const sem = &slot->sema;
  std::lock_guard<std::mutex> lock(sem->mutex);
+ if (slot->generation.load(std::memory_order_relaxed) != slotGeneration) {
+  return SCE_KERNEL_ERROR_ESRCH;
+ }
+ const void* caller = __builtin_return_address(0);
  if (count > sem->maxCount - sem->tokenCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
  const auto before = sem->tokenCount;
  sem->tokenCount += count;
- if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount);
+ if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), count, before, sem->tokenCount, caller);
  for (KernelSemaWaiter* waiter = sem->queue.head; waiter != nullptr;) {
   if (waiter->need > sem->tokenCount) break;
   KernelSemaWaiter* next = waiter->next;
@@ -97,24 +217,30 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) {
- if (sem == nullptr) {
+int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* time) {
+ std::uint64_t slotGeneration = 0;
+ SemaSlot* const slot = LookupSemaSlot(handle, slotGeneration);
+ if (slot == nullptr) {
+  return SCE_KERNEL_ERROR_ESRCH;
+ }
+
+ KernelSemaPrivate* const sem = &slot->sema;
+ std::unique_lock<std::mutex> lock(sem->mutex);
+ if (slot->generation.load(std::memory_order_relaxed) != slotGeneration) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
  if (need <= 0 || need > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
-
- std::unique_lock<std::mutex> lock(sem->mutex);
  const void* caller = __builtin_return_address(0);
  if (TraceSync()) {
   KernelUseconds tracedTime = 0;
   const bool readable = time != nullptr && GuestCopyIn_nid_no_patch(&tracedTime, time, sizeof(tracedTime));
   const long long timeout = time == nullptr ? -1LL : readable ? static_cast<long long>(tracedTime) : -2LL;
-  std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), need, sem->tokenCount, timeout, caller);
+  std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), need, sem->tokenCount, timeout, caller);
  }
  const auto traceSyncWaitEnd = [&](int result) {
-  if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), result, sem->tokenCount, caller);
+  if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), result, sem->tokenCount, caller);
  };
  if (sem->deleted) {
   traceSyncWaitEnd(SCE_KERNEL_ERROR_EACCES);
@@ -217,12 +343,18 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
  return SCE_KERNEL_ERROR_ETIMEDOUT;
 }
 
-int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
- if (sem == nullptr) {
+int APS5_VABI sceKernelCancelSema(KernelSema handle, int count, int* threads) {
+ std::uint64_t slotGeneration = 0;
+ SemaSlot* const slot = LookupSemaSlot(handle, slotGeneration);
+ if (slot == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
 
+ KernelSemaPrivate* const sem = &slot->sema;
  std::lock_guard<std::mutex> lock(sem->mutex);
+ if (slot->generation.load(std::memory_order_relaxed) != slotGeneration) {
+  return SCE_KERNEL_ERROR_ESRCH;
+ }
  if (count > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
@@ -237,17 +369,26 @@ int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelDeleteSema(KernelSema sem) {
- if (sem == nullptr) {
+int APS5_VABI sceKernelDeleteSema(KernelSema handle) {
+ std::uint64_t slotGeneration = 0;
+ SemaSlot* const slot = LookupSemaSlot(handle, slotGeneration);
+ if (slot == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
-
- std::unique_lock<std::mutex> lock(sem->mutex);
- sem->deleted = true;
- for (KernelSemaWaiter* waiter = sem->queue.head; waiter != nullptr; waiter = waiter->next) waiter->wake.NotifyOne();
- sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });
- lock.unlock();
- delete sem;
+ const auto index = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle) & kSemaIndexMask);
+ const std::uint64_t retiredGeneration = slotGeneration + 1;
+ {
+  KernelSemaPrivate* const sem = &slot->sema;
+  std::unique_lock<std::mutex> lock(sem->mutex);
+  if (slot->generation.load(std::memory_order_relaxed) != slotGeneration) {
+   return SCE_KERNEL_ERROR_ESRCH;
+  }
+  slot->generation.store(retiredGeneration, std::memory_order_release);
+  sem->deleted = true;
+  for (KernelSemaWaiter* waiter = sem->queue.head; waiter != nullptr; waiter = waiter->next) waiter->wake.NotifyOne();
+  sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });
+ }
+ RecycleSemaSlot(index, retiredGeneration);
  return KERNEL_SEMA_OK;
 }
 
