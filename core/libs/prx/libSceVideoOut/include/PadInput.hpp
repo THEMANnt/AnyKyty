@@ -65,6 +65,8 @@ private:
     void watchInputMapping(std::string titleId, Pad::InputMappingWatch watch);
     void publish(std::uint64_t frame, int slot);
     void setMouseMode(bool enabled);
+    void pauseMouseMode();
+    void showMouseModeStatus() const;
     void openAvailableControllers();
     void openController(int deviceIndex);
     void closeController(int slot);
@@ -95,6 +97,7 @@ private:
     Port0Presence::Presence port0;
     bool padCaptured = false;
     bool controllerSubsystem = false;
+    bool mouseModePaused = false;
     bool hostFocusSynced = false;
     SDL_hid_device* haptics = nullptr;
     std::atomic<bool> hapticsRunning{false};

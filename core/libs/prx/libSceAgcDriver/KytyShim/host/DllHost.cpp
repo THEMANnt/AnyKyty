@@ -547,6 +547,11 @@ extern "C" void AgcDriverPadStatusShow_nid_postfix() {
     Note("the controller status overlay");
 }
 
+extern "C" void AgcDriverPadStatusMouseMode_nid_postfix(const char* shortcut, bool enabled) {
+    static_cast<void>(shortcut);
+    static_cast<void>(enabled);
+}
+
 extern "C" bool AgcDriverTraceRecording_nid_postfix() {
     return false;
 }
