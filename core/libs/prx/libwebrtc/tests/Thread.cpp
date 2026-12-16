@@ -258,6 +258,8 @@ struct ResultPage {
     }
 };
 
+// A thread whose name field crosses into the second of two pages at `size`: with that page read-only a name write
+// can store `reserved` and the pointer and then fail.
 struct StraddlingThread {
     SocketServer server;
     unsigned char* base = nullptr;
@@ -310,6 +312,12 @@ std::atomic<bool> partialLocksBoth{false};
 std::atomic<StraddlingThread*> lockOnNameWrite{nullptr};
 std::atomic<int> lockAtNameWrite{0};
 
+// Counts host writes of the whole name field. Armed with `partialNameWrite`, the write after the grown block was
+// allocated first gets what a copy that stops at a read-only page leaves on Linux and Windows (`reserved`, the new
+// pointer and the rest of the union, which is unchanged), then the page of `size` and `capacity` turns read-only,
+// so the copy itself fails on every host. With `partialLocksBoth` the first page turns read-only as well, so the
+// stored pointer cannot be written back either. Armed with `lockOnNameWrite`, write number `lockAtNameWrite` only
+// finds the page of `size` and `capacity` read-only.
 void NameFieldHostWrite(std::uintptr_t address, std::size_t bytes) {
     if (address != nameField.load() || bytes != sizeof(WebRtcGuestString)) return;
     if (++nameFieldWrites == lockAtNameWrite.load()) {
@@ -359,6 +367,8 @@ bool HasDefaultName(const void* thread) {
     return name.reserved == 0 && name.capacity == (expected.size() | 15) && Text(name) == expected && WebRtcGuestStringData(name)[name.size] == '\0';
 }
 
+// The default name only needs heap storage when "Thread 0x<address>" is longer than the 15 inline bytes,
+// which depends on where the host put the object (a Windows stack can sit below 0x1000000).
 bool NameOnHeap(const WebRtcGuestString& name) {
     return name.capacity > 15;
 }
@@ -1012,6 +1022,8 @@ void TestSetNamePartialWrite() {
         std::lock_guard lock(heapMutex);
         return std::vector<void*>(heapFreed.begin() + static_cast<std::ptrdiff_t>(freed), heapFreed.end());
     };
+    // Runs SetName with the suffix allocation of `growth` bytes watched, armed as the caller set up, and returns
+    // the grown block.
     const auto failSetName = [&](const char* text, std::size_t size, std::size_t growth) {
         TakeAllocations();
         freed = freedCount();
@@ -1022,6 +1034,8 @@ void TestSetNamePartialWrite() {
         return grownName.load();
     };
 
+    // The page of `size` and `capacity` turns read-only while the grown block is allocated: the field is checked again
+    // before the second write, so nothing of it is stored and the plain name stays.
     protectOnNameGrowth = thread.get();
     void* grown = failSetName("network-thread-long-name", 24, 48);
     Require(grown && nameFieldWrites.load() == 1);
@@ -1030,6 +1044,8 @@ void TestSetNamePartialWrite() {
     Require((TakeAllocations() == std::vector<std::size_t>{32, 48}) && (freedSince() == std::vector<void*>{previous.pointer, grown}));
     thread->SecondPageWritable(true);
 
+    // A write that stores the new pointer and then fails is undone: the plain name is back in the field, matching its
+    // own 32-byte block, and the grown block is freed after the name it replaced.
     WebRtcGuestString plain = name;
     partialNameWrite = thread.get();
     grown = failSetName("network-thread-long-name", 24, 48);
@@ -1038,6 +1054,8 @@ void TestSetNamePartialWrite() {
     Require((TakeAllocations() == std::vector<std::size_t>{32, 48}) && (freedSince() == std::vector<void*>{plain.pointer, grown}));
     thread->SecondPageWritable(true);
 
+    // The same with an inline previous name, whose first 8 bytes share the union with the stored pointer: the inline
+    // text comes back and the grown block, the only allocation, is freed.
     Require(setName(self, "0123456789", 10, nullptr));
     plain = NameOf(self);
     Require(!NameOnHeap(plain));
@@ -1048,6 +1066,8 @@ void TestSetNamePartialWrite() {
     Require((TakeAllocations() == std::vector<std::size_t>{32}) && (freedSince() == std::vector<void*>{grown}));
     thread->SecondPageWritable(true);
 
+    // When the stored pointer cannot be written back either, the field stays as the guest will read it. With an inline
+    // capacity it does not refer to the grown block, so that block is freed.
     partialNameWrite = thread.get();
     partialLocksBoth = true;
     grown = failSetName("0123456789", 10, 32);
@@ -1056,6 +1076,8 @@ void TestSetNamePartialWrite() {
     Require((TakeAllocations() == std::vector<std::size_t>{32}) && (freedSince() == std::vector<void*>{grown}));
     thread->Writable(true);
 
+    // A suffix that fits the heap block of the plain name goes into that block before the field is written. When that
+    // write fails, the field is the plain name again and its block gets the terminator back.
     Require(setName(self, "network-thread-long-name", 24, nullptr));
     plain = NameOf(self);
     Require(plain.capacity == 31);
@@ -1073,6 +1095,9 @@ void TestSetNamePartialWrite() {
     thread->SecondPageWritable(true);
     plain = name;
 
+    // With a heap capacity it refers to the grown block, which stays (with the plain name's size and capacity, the only
+    // words the failed write left), while the plain name it replaced is freed after the name before it; destroying
+    // the thread frees the grown block once.
     partialNameWrite = thread.get();
     partialLocksBoth = true;
     grown = failSetName("network-thread-long-name", 24, 48);

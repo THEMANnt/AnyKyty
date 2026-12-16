@@ -49,20 +49,16 @@
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "DecimalFloat.hpp"
 
-#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <system_error>
-#include <vector>
 
 namespace {
 
 constexpr std::size_t MaxSignificantDigits = 772;
-constexpr std::size_t ConversionBufferSize = 64;
 constexpr std::int64_t MaxExponent = std::numeric_limits<int>::max() / 2;
 constexpr std::int64_t MaxDecimalPower = 309;
 constexpr std::int64_t MinDecimalPower = -324;
@@ -100,7 +96,7 @@ TFloat Convert(char* digits, std::size_t digitCount, std::int64_t exponent) {
     if (exponent + count - 1 >= MaxDecimalPower) return std::numeric_limits<TFloat>::infinity();
     if (exponent + count <= MinDecimalPower) return 0;
     digits[digitCount++] = 'e';
-    const auto exponentResult = std::to_chars(digits + digitCount, digits + MaxSignificantDigits + 32, exponent);
+    const auto exponentResult = std::to_chars(digits + digitCount, digits + MaxSignificantDigits + 31, exponent);
     if (exponentResult.ec != std::errc()) throw std::logic_error("WTF::parseDouble: exponent formatting overflowed");
     *exponentResult.ptr = '\0';
     TFloat value = 0;
@@ -200,7 +196,7 @@ private:
     const TCharacter* input;
     const TCharacter* current;
     const TCharacter* end;
-    char digits[MaxSignificantDigits + 33];
+    char digits[MaxSignificantDigits + 32];
     std::size_t digitCount = 0;
     std::int64_t exponent = 0;
     std::int64_t insignificantDigits = 0;

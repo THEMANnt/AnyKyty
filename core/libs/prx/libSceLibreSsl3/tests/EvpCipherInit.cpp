@@ -5,6 +5,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -150,8 +151,9 @@ int main() {
     bool threw = false;
     try {
         EVP_EncryptInit_nid_postfix(nullptr, &cipher, key, iv);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        threw = message.starts_with("EVP_CIPHER_CTX_init_nid_postfix") && message.find("faults on") != std::string_view::npos;
     }
     Require(threw);
     TestRsaSet0LeavesComponentFlags();

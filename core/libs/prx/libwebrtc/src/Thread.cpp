@@ -40,6 +40,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+/* https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/rtc_base/thread.cc */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
@@ -195,6 +196,8 @@ char* HeapBlock(const WebRtcGuestString& name) {
     return name.capacity > WebRtcGuestStringInlineCapacity ? name.pointer : nullptr;
 }
 
+// Writes `previous` back over each 8-byte word of the field that a failed write changed. A write that stops at a
+// page that turned read-only has only stored words before that page, and those are writable again.
 bool RestoreName(std::uint8_t* field, const WebRtcGuestString& previous) {
     std::array<std::uint64_t, sizeof(WebRtcGuestString) / sizeof(std::uint64_t)> words{};
     std::memcpy(words.data(), &previous, sizeof(previous));
@@ -214,6 +217,12 @@ bool RestoreName(std::uint8_t* field, const WebRtcGuestString& previous) {
     return restored;
 }
 
+// Undoes a failed write of `next` over `previous`. Before the write started only `next` needs freeing. A write
+// that started may have stored the start of `next`, so the changed words are written back and `next` is freed.
+// A suffix that fit the block of `previous` was already written into it, so that block gets its terminator back.
+// Only if that fails too, the field keeps whatever the guest will read from it: a heap block it refers to (by
+// pointer and a heap capacity) stays, the other one is freed, and if the field cannot be read neither is, because a
+// leak is safer than freeing a block the guest may still hold.
 void ReleaseUnpublished(std::uint8_t* field, const WebRtcGuestString& next, const WebRtcGuestString& previous, bool started) {
     const bool shared = HeapBlock(next) == HeapBlock(previous);
     if (!started || RestoreName(field, previous)) {
@@ -238,6 +247,8 @@ void ReleaseUnpublished(std::uint8_t* field, const WebRtcGuestString& next, cons
     if (HeapBlock(previous) != HeapBlock(held)) ReleaseName(previous);
 }
 
+// Writes `next` over the name field, which holds `previous`, and frees the block `previous` no longer needs.
+// Allocating `next` can run guest heap callbacks, so the whole field is checked again right before the write.
 void PublishName(void* thread, const WebRtcGuestString& next, const WebRtcGuestString& previous, const char* message) {
     auto* field = static_cast<std::uint8_t*>(thread) + kNameOffset;
     bool started = false;

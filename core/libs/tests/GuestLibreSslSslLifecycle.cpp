@@ -13,6 +13,7 @@
 #include <set>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -108,6 +109,18 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
     } catch (const std::runtime_error&) {
         return;
     } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false, location);
+}
+
+template <typename TAction>
+void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
         return;
     }
     Require(false, location);
@@ -219,17 +232,23 @@ void TestGuestPointers() {
     RequireRejected([&] { SSL_CTX_free_nid_postfix(unmappedContext); });
     RequireRejected([&] { SSL_new_nid_postfix(unmappedContext); });
     RequireRejected([&] { SSL_free_nid_postfix(unmappedSsl); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(unmappedSsl, unmappedContext); });
+    RequireRejected([&] { SSL_set_bio_nid_postfix(unmappedSsl, nullptr, nullptr); });
     RequireRejected([&] { SSL_set_fd_nid_postfix(unmappedSsl, 7); });
     RequireRejected([&] { SSL_get_fd_nid_postfix(unmappedSsl); });
 
     LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
     Require(ctx != nullptr && ssl != nullptr);
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(ssl, unmappedContext); });
     LibreSslCtx* readOnlyContext = ReadOnlyCopy(*ctx);
     LibreSslSsl* readOnlySsl = ReadOnlyCopy(*ssl);
     RequireRejected([&] { SSL_CTX_free_nid_postfix(readOnlyContext); });
     RequireRejected([&] { SSL_new_nid_postfix(readOnlyContext); });
     RequireRejected([&] { SSL_free_nid_postfix(readOnlySsl); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(readOnlySsl, readOnlyContext); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(ssl, readOnlyContext); });
+    RequireRejected([&] { SSL_set_bio_nid_postfix(readOnlySsl, nullptr, nullptr); });
     RequireRejected([&] { SSL_set_fd_nid_postfix(readOnlySsl, 7); });
     Require(std::memcmp(readOnlyContext, ctx, sizeof(*ctx)) == 0 && std::memcmp(readOnlySsl, ssl, sizeof(*ssl)) == 0);
     Require(SSL_get_fd_nid_postfix(readOnlySsl) == -1);
@@ -239,6 +258,7 @@ void TestGuestPointers() {
     LibreSslCtx detached = *ctx;
     detached.internal = reinterpret_cast<LibreSslCtxInternal*>(std::uintptr_t {0x10});
     RequireRejected([&] { SSL_new_nid_postfix(&detached); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(ssl, &detached); });
     detached.references = 1;
     RequireRejected([&] { SSL_CTX_free_nid_postfix(&detached); });
     Require(ctx->references == 3);
@@ -388,6 +408,42 @@ void TestContextReferences() {
     Require(ctx->references == 2 && contextReleased == released);
     SSL_free_nid_postfix(second);
     Require(contextReleased == released + 1 && lastContextReleased == ctx);
+}
+
+void TestSetSslCtx() {
+    RequireFault([] { SSL_set_SSL_CTX_nid_postfix(nullptr, nullptr); }, "SSL_set_SSL_CTX_nid_postfix");
+    LibreSslCtx* initial = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslCtx* other = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(initial);
+    Require(initial->references == 3 && other->references == 1);
+
+    void* const firstCert = ssl->cert;
+    Require(SSL_set_SSL_CTX_nid_postfix(ssl, initial) == initial);
+    Require(ssl->cert == firstCert && initial->references == 3);
+
+    const void* digest = &exMarker;
+    Write<const void*>(ssl->cert, 80 + 2 * 24 + 16, digest);
+    Require(SSL_set_SSL_CTX_nid_postfix(ssl, other) == other);
+    Require(ssl->ctx == other && ssl->initialCtx == initial && SSL_get_SSL_CTX_nid_postfix(ssl) == other);
+    Require(initial->references == 2 && other->references == 2);
+    Require(ssl->cert != nullptr && ssl->cert != other->internal->cert && Read<int>(ssl->cert, 248) == 1);
+    Require(Read<void*>(ssl->cert, 0) == static_cast<unsigned char*>(ssl->cert) + 80);
+    Require(Read<const void*>(ssl->cert, 80 + 2 * 24 + 16) == digest);
+
+    Require(SSL_set_SSL_CTX_nid_postfix(ssl, nullptr) == initial);
+    Require(ssl->ctx == initial && initial->references == 3 && other->references == 1);
+    Require(Read<const void*>(ssl->cert, 80 + 2 * 24 + 16) == digest);
+    Write<const void*>(ssl->cert, 80 + 2 * 24 + 16, nullptr);
+
+    Require(SSL_set_SSL_CTX_nid_postfix(ssl, nullptr) == initial);
+    Require(ssl->ctx == initial && initial->references == 3);
+
+    SSL_set_SSL_CTX_nid_postfix(ssl, other);
+    SSL_CTX_free_nid_postfix(other);
+    Require(other->references == 1);
+    SSL_free_nid_postfix(ssl);
+    Require(initial->references == 1);
+    SSL_CTX_free_nid_postfix(initial);
 }
 
 void TestSslNew() {
@@ -612,11 +668,33 @@ void TestDescriptors() {
     LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
     Require(SSL_get_fd_nid_postfix(ssl) == -1);
-    RequireThrows([] { SSL_get_fd_nid_postfix(nullptr); });
-    RequireThrows([] { SSL_set_fd_nid_postfix(nullptr, 3); });
+    RequireFault([] { SSL_get_fd_nid_postfix(nullptr); }, "SSL_get_fd_nid_postfix");
+    RequireFault([] { SSL_set_fd_nid_postfix(nullptr, 3); }, "SSL_set_fd_nid_postfix");
 
     Require(SSL_set_fd_nid_postfix(ssl, 7) == 1);
     RequireSocketBio(ssl, 7);
+    auto* socketBio = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    int fd = 0;
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, &fd) == 7 && fd == 7);
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, nullptr) == 7);
+    fd = 13;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd) == 1);
+    RequireSocketBio(ssl, 13);
+    RequireThrows([&] { BIO_ctrl_nid_postfix(socketBio, 104, 0, nullptr); });
+    RequireSocketBio(ssl, 13);
+    fd = 14;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 1, &fd) == 1);
+    Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
+    fd = 15;
+    RequireThrows([&] { BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd); });
+    Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
+    socketBio->initialized = 0;
+    socketBio->flags = 1;
+    fd = 99;
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, &fd) == -1 && fd == 99);
+    fd = 16;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd) == 1);
+    RequireSocketBio(ssl, 16);
     Require(SSL_set_fd_nid_postfix(ssl, 12) == 1);
     RequireSocketBio(ssl, 12);
     Require(SSL_set_fd_nid_postfix(ssl, 0) == 1);
@@ -641,6 +719,57 @@ void TestDescriptors() {
     SSL_CTX_free_nid_postfix(ctx);
 }
 
+bool IsLive(const void* pointer) {
+    return live.contains(const_cast<void*>(pointer));
+}
+
+void RequireBios(const LibreSslSsl* ssl, const void* read, const void* write) {
+    Require(SSL_get_rbio_nid_postfix(ssl) == read && SSL_get_wbio_nid_postfix(ssl) == write);
+}
+
+void TestSetBio() {
+    RequireFault([] { SSL_set_bio_nid_postfix(nullptr, nullptr, nullptr); }, "SSL_set_bio_nid_postfix");
+    LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+    LibreSsl::Bio* first = LibreSslNewSocketBio_nid_no_patch(3);
+    LibreSsl::Bio* second = LibreSslNewSocketBio_nid_no_patch(4);
+    LibreSsl::Bio* third = LibreSslNewSocketBio_nid_no_patch(5);
+    LibreSsl::Bio* fourth = LibreSslNewSocketBio_nid_no_patch(6);
+
+    SSL_set_bio_nid_postfix(ssl, first, first);
+    RequireBios(ssl, first, first);
+    Require(SSL_get_fd_nid_postfix(ssl) == 3);
+    SSL_set_bio_nid_postfix(ssl, first, first);
+    RequireBios(ssl, first, first);
+    Require(IsLive(first));
+
+    SSL_set_bio_nid_postfix(ssl, third, second);
+    RequireBios(ssl, third, second);
+    Require(!IsLive(first) && IsLive(second) && IsLive(third));
+
+    SSL_set_bio_nid_postfix(ssl, fourth, second);
+    RequireBios(ssl, fourth, second);
+    Require(!IsLive(third) && IsLive(second) && IsLive(fourth));
+
+    SSL_set_bio_nid_postfix(ssl, fourth, fourth);
+    RequireBios(ssl, fourth, fourth);
+    Require(!IsLive(second) && IsLive(fourth));
+
+    SSL_set_bio_nid_postfix(ssl, nullptr, nullptr);
+    RequireBios(ssl, nullptr, nullptr);
+    Require(!IsLive(fourth) && SSL_get_fd_nid_postfix(ssl) == -1);
+    SSL_set_bio_nid_postfix(ssl, nullptr, nullptr);
+
+    LibreSsl::Bio* write = LibreSslNewSocketBio_nid_no_patch(7);
+    SSL_set_bio_nid_postfix(ssl, nullptr, write);
+    RequireBios(ssl, nullptr, write);
+    Require(SSL_set_fd_nid_postfix(ssl, 8) == 1);
+    Require(!IsLive(write) && SSL_get_fd_nid_postfix(ssl) == 8);
+
+    SSL_free_nid_postfix(ssl);
+    SSL_CTX_free_nid_postfix(ctx);
+}
+
 }
 
 int main() {
@@ -651,6 +780,7 @@ int main() {
     Run(TestMethodSlots);
     Run(TestContextNew);
     Run(TestContextReferences);
+    Run(TestSetSslCtx);
     Run(TestSslNew);
     Run(TestExDataTeardownUnderHostAllocationFailure);
     Run(TestStoredExDataReachesRelease);
@@ -658,6 +788,7 @@ int main() {
     Run(TestInheritedDefaults);
     Run(TestInheritedLists);
     Run(TestDescriptors);
+    Run(TestSetBio);
     Require(live.empty());
     std::puts("libSceLibreSsl SSL lifecycle tests passed");
     return 0;
