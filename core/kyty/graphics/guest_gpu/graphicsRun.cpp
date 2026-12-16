@@ -1706,7 +1706,8 @@ bool CommandProcessor::RewindSkipsLabelDrain(const Pm4Execution& execution, cons
 }
 
 static bool HasWaitImage(TextureCache& textures, uint64_t address, uint32_t bytes) {
-	return textures.IsRegionRegistered(address, bytes);
+	return textures.HasActiveOrGpuWrittenImages(address, bytes) ||
+	       textures.WriteBackTick(address, bytes) != 0;
 }
 
 void CommandProcessor::RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick) {
@@ -2148,7 +2149,9 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 	    (m_label_dependency_tick == 0 && m_label_write_sequence == 0 &&
 	     m_pipeline->FindPendingWrite(address, bytes) == nullptr &&
 	     !GetScheduler().HasPendingGuestOperations(address, bytes)) ||
-	    m_renderer.GetTextureCache().MayHoldImages(address, bytes) ||
+	    HasWaitImage(m_renderer.GetTextureCache(), address, bytes) ||
+	    (source == GpuWriteSource::DmaData &&
+	     m_renderer.GetTextureCache().OverlapsSurfaceMeta(address, bytes)) ||
 	    LibKernel::Memory::FindBackingPointer(address, bytes) == nullptr) {
 		return false;
 	}
@@ -2176,8 +2179,8 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 		auto* dst = reinterpret_cast<uint32_t*>(address);
 		const bool dma = source == GpuWriteSource::DmaData;
 		uint64_t tick = 0;
-		if (buffers.HasGpuDirtyBytes(address, bytes) || textures.MayHoldImages(address, bytes) ||
-		    (dma && textures.IsMeta(address))) {
+		if (buffers.HasGpuDirtyBytes(address, bytes) || HasWaitImage(textures, address, bytes) ||
+		    (dma && textures.OverlapsSurfaceMeta(address, bytes))) {
 			const auto required = std::max(dependency, m_label_write_tick.load(std::memory_order_relaxed));
 			if (required != 0) {
 				KYTY_FRAME_STAGE(Label);
@@ -2194,6 +2197,7 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 			}
 			publication->store(true, std::memory_order_release);
 		} else {
+			m_renderer.PrepareGpuWrite(dst, bytes);
 			tick = scheduler.CurrentTick();
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			using Producer = CommandScheduler::LabelProducer;
@@ -2264,8 +2268,9 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 			}
 		};
 		if (valid && !buffers.HasGpuDirtyBytes(dst_address, num_bytes) &&
-		    !m_renderer.GetTextureCache().MayHoldImages(dst_address, num_bytes) &&
+		    !HasWaitImage(m_renderer.GetTextureCache(), dst_address, num_bytes) &&
 		    LibKernel::Memory::FindBackingPointer(dst_address, num_bytes) != nullptr) {
+			m_renderer.PrepareGpuWrite(address, num_bytes);
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			scheduler.DeferPriorityOperation([this, address, num_bytes, done] {
 				const auto value = Sync::ReadReferenceClock();

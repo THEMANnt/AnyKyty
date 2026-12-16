@@ -2724,8 +2724,36 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
+bool TextureCache::SettlePendingGuestWrites(uint64_t address, uint64_t size)
+    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	if (!m_scheduler.HasPendingGuestOperations(address, size)) {
+		return false;
+	}
+	const auto fence = m_scheduler.PendingGuestWrites(address, size);
+	if (fence.id == 0 || fence.regular_tick != 0) {
+		return false;
+	}
+	const bool locked = m_lock.OwnedByCurrentThread();
+	if (locked) {
+		m_lock.unlock();
+	}
+	if (fence.tick == m_scheduler.CurrentTick()) {
+		m_scheduler.Flush();
+	}
+	m_scheduler.WaitGuestWritesUpTo(address, size, fence.id);
+	if (locked) {
+		m_lock.lock();
+	}
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
+	if ((image.IsBufferModified() || image.IsCpuDirty()) &&
+	    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+	    image.info.samples == 1) {
+		(void)SettlePendingGuestWrites(image.info.data.address, image.info.data.size);
+	}
 	TrackImage(id);
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		image.RefreshComplete();
@@ -2748,6 +2776,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (upload) {
+		if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+			TrackImage(id);
+		}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainRangeForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -4447,6 +4478,9 @@ bool TextureCache::QueueRefresh(ImageId id) {
 		RefreshImage(id);
 		return false;
 	}
+	if (image.IsBufferModified() || image.IsCpuDirty()) {
+		(void)SettlePendingGuestWrites(image.info.data.address, image.info.data.size);
+	}
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
@@ -4503,6 +4537,9 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			const bool  tiled  = image.info.IsTiled();
 			const auto  linear = tiled ? Common::AlignUp(image.info.LinearSize(), alignment) : 0u;
 			if (!items.empty() && (bytes + image.info.data.size > RoundBytes || scratch + linear > ScratchBytes)) break;
+			if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+				TrackImage(ids[next]);
+			}
 			const auto [source, offset] = m_buffer_cache.ObtainRangeForImage(image.info.data.address, image.info.data.size);
 			if (source == nullptr) {
 				EXIT("TextureCache: failed to obtain image upload source\n");
@@ -6329,6 +6366,37 @@ bool TextureCache::HasGpuWrittenImages(uint64_t address, uint64_t size) {
 		return written;
 	});
 	return written;
+}
+
+bool TextureCache::HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size) {
+	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+		return false;
+	}
+	Common::ScopedLock lock {m_lock};
+	bool               active = false;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
+		const bool aliases_written_depth =
+		    image.depth_id &&
+		    (m_slot_images[image.depth_id].IsGpuModified() ||
+		     m_slot_images[image.depth_id].readback_begin != 0 ||
+		     m_download_images.contains(image.depth_id));
+		active = !image.IsDefinitelyCpuDirty() || image.IsPartiallyCpuDirty() ||
+		         image.IsGpuModified() || image.IsBufferModified() ||
+		         image.binding.is_bound || image.binding.is_target ||
+		         image.binding.shader_write || image.HasPendingHtileClear() ||
+		         aliases_written_depth || image.readback_begin != 0 ||
+		         m_download_images.contains(id);
+		return active;
+	});
+	return active;
+}
+
+bool TextureCache::OverlapsSurfaceMeta(uint64_t address, uint64_t size) {
+	if (size == 0) {
+		return false;
+	}
+	Common::ScopedLock lock {m_lock};
+	return OverlapsSurfaceMetaLocked(address, size);
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
