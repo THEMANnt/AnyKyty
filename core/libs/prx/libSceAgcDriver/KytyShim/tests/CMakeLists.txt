@@ -485,6 +485,12 @@ target_include_directories(kyty_shim_cache_topology_tests PRIVATE ${CMAKE_SOURCE
 add_test(NAME kyty_shim_cache_topology COMMAND kyty_shim_cache_topology_tests)
 set_tests_properties(kyty_shim_cache_topology PROPERTIES TIMEOUT 20)
 
+add_test_executable(kyty_shim_exact_pipeline_misses_tests ${CMAKE_CURRENT_SOURCE_DIR}/ExactPipelineMisses.cpp)
+configure_host_test_executable(kyty_shim_exact_pipeline_misses_tests)
+target_include_directories(kyty_shim_exact_pipeline_misses_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+add_test(NAME kyty_shim_exact_pipeline_misses COMMAND kyty_shim_exact_pipeline_misses_tests)
+set_tests_properties(kyty_shim_exact_pipeline_misses PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "kyty_shim_exact_pipeline_misses: ok")
+
 add_test_executable(kyty_shim_command_blocks_tests ${CMAKE_CURRENT_SOURCE_DIR}/CommandBlocks.cpp)
 configure_host_test_executable(kyty_shim_command_blocks_tests)
 target_include_directories(kyty_shim_command_blocks_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
@@ -1847,6 +1853,21 @@ set_tests_properties(kyty_shim_generic_graphics_recorded_exact PROPERTIES TIMEOU
         PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_recorded_exact: ok")
 if(WIN32)
     set_property(TEST kyty_shim_generic_graphics_recorded_exact APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
+add_test_executable(kyty_shim_generic_graphics_prefer_exact_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsPreferExact.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_generic_graphics_prefer_exact_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_generic_graphics_prefer_exact_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_generic_graphics_prefer_exact_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_generic_graphics_prefer_exact_tests)
+add_dependencies(kyty_shim_generic_graphics_prefer_exact_tests agc_frame_replay)
+add_test(NAME kyty_shim_generic_graphics_prefer_exact COMMAND kyty_shim_generic_graphics_prefer_exact_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_generic_graphics_prefer_exact PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_prefer_exact: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_generic_graphics_prefer_exact APPEND PROPERTY
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 

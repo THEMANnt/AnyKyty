@@ -97,6 +97,9 @@ public:
 			Relax();
 		}
 	}
+	[[nodiscard]] bool OwnedByCurrentThread() const noexcept {
+		return m_owner.load(std::memory_order_relaxed) == CurrentThread();
+	}
 
 private:
 	static constexpr uint32_t SpinRounds = 4096;

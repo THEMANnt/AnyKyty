@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/timer.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -1559,6 +1560,11 @@ void RenderExecutor::CommitThinDraw(
 	} else {
 		EmitIndirectDrawPrimitives(vk_buffer, draw.indexed, args_buffer, count_buffer, indirect.count,
 		                           indirect.stride);
+	}
+	if (Common::FrameProfile::On() &&
+	    std::any_of(bound.modules.begin(), bound.modules.begin() + bound.stage_count,
+	                [](const ShaderModule* module) { return module->info.bindings.generic_graphics; })) {
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::GenericServed);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

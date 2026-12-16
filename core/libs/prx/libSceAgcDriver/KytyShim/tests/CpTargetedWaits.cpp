@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/shader.h"
@@ -807,6 +808,128 @@ const char* ProbeCrossQueueUntrackedFloor(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeStaleCpuDirtyImageAllowsLabelCoalescing(GraphicContext& graphics) {
+	constexpr uint64_t Page      = 0x4000;
+	constexpr uint64_t ImageSize = Page;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for stale-image label test");
+	const auto base       = reinterpret_cast<uint64_t>(guest);
+	const auto image_addr = base + Page;
+	const auto label_addr = image_addr + 0x40u;
+	const auto write_addr = image_addr + 0x100u;
+	const auto defer_addr = image_addr + 0x200u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 4 * Page); }};
+
+	const std::vector<uint8_t> zeros(4 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	TextureCache::ImageDesc desc {};
+	desc.info.data            = {image_addr, ImageSize};
+	desc.info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+	desc.info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+	desc.info.type            = Prospero::ImageType::kColor2D;
+	desc.info.extent          = vk::Extent3D {64u, 64u, 1u};
+	desc.info.resources       = {.levels = 1u, .layers = 1u};
+	desc.info.pitch           = 64u;
+	desc.info.bytes_per_block = 4u;
+	desc.info.tile_mode       = Prospero::TileMode::kLinear;
+	desc.info.UpdateSize();
+	desc.view_info.format     = vk::Format::eR8G8B8A8Unorm;
+	desc.view_info.type       = vk::ImageViewType::e2D;
+	desc.type                 = TextureCache::BindingType::Texture;
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 4 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		auto& textures = renderer.GetTextureCache();
+		ImageId img_id {};
+		bool clean_active = false;
+		bool dirty_active = true;
+		gpu.SendCommandSync([&] {
+			img_id = textures.FindImage(desc);
+			textures.UpdateImage(img_id);
+			clean_active = textures.HasActiveOrGpuWrittenImages(label_addr, sizeof(uint32_t));
+			(void)textures.InvalidateMemory(image_addr, ImageSize);
+			dirty_active = textures.HasActiveOrGpuWrittenImages(label_addr, sizeof(uint32_t));
+		});
+		if (!clean_active) {
+			failure = "clean registered image was not protected by HasActiveOrGpuWrittenImages";
+		} else if (dirty_active) {
+			failure = "stale CPU-dirty non-GPU-modified image remained marked active";
+		}
+
+		uint64_t tick_before = 0;
+		uint64_t tick_after  = 0;
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] { tick_before = renderer.GetCommandScheduler().CurrentTick(); });
+			std::vector<uint32_t> cmd;
+			for (uint32_t v = 1u; v <= 4u; ++v) {
+				AppendReleaseMem32(cmd, label_addr, v);
+				AppendWaitRegMem32Equal(cmd, label_addr, v);
+				AppendWriteData32(cmd, write_addr, 0x1000u + v);
+			}
+			gpu.Submit(cmd);
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { tick_after = renderer.GetCommandScheduler().CurrentTick(); });
+			if (tick_after - tick_before > 2u) {
+				failure = "stale CPU-dirty registered image forced extra flushes across RELEASE_MEM/WAIT_REG_MEM/WRITE_DATA";
+			}
+			if (failure == nullptr && FinishAndReadWord(renderer, label_addr) != 4u) {
+				failure = "label_addr did not observe final RELEASE_MEM value 4";
+			} else if (failure == nullptr && FinishAndReadWord(renderer, write_addr) != 0x1004u) {
+				failure = "write_addr did not observe final WRITE_DATA value 0x1004";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> cmd_defer;
+			AppendReleaseMem32(cmd_defer, label_addr, 9u);
+			AppendWaitRegMem32Equal(cmd_defer, label_addr, 9u);
+			AppendWriteData32(cmd_defer, defer_addr, 0x11223344u);
+			gpu.Submit(cmd_defer);
+			gpu.WaitForIdle();
+			bool refreshed_clean = false;
+			gpu.SendCommandSync([&] {
+				textures.RefreshImages({&img_id, 1});
+				refreshed_clean = textures.HasActiveOrGpuWrittenImages(defer_addr, sizeof(uint32_t));
+			});
+			if (ReadBackingWord(defer_addr, "could not read deferred image write backing") != 0x11223344u) {
+				failure = "RefreshImages did not settle pending deferred WRITE_DATA";
+			} else if (!refreshed_clean) {
+				failure = "RefreshImages left refreshed image spuriously CPU-dirty after settling deferred WRITE_DATA";
+			}
+		}
+
+		if (failure == nullptr) {
+			bool rt_active      = false;
+			bool rt_inv_active  = false;
+			gpu.SendCommandSync([&] {
+				TextureCache::ImageDesc rt_desc = desc;
+				rt_desc.type = TextureCache::BindingType::RenderTarget;
+				rt_desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+				const auto rt_id = textures.FindImage(rt_desc);
+				(void)textures.FindRenderTarget(rt_id, rt_desc);
+				rt_active = textures.HasActiveOrGpuWrittenImages(label_addr, sizeof(uint32_t));
+				(void)textures.InvalidateMemory(image_addr, ImageSize);
+				rt_inv_active = textures.HasActiveOrGpuWrittenImages(label_addr, sizeof(uint32_t));
+			});
+			if (!rt_active || !rt_inv_active) {
+				failure = "GPU-modified render target was not protected by HasActiveOrGpuWrittenImages";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -833,6 +956,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeCrossQueueUntrackedFloor(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeStaleCpuDirtyImageAllowsLabelCoalescing(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}

@@ -988,6 +988,9 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			return kept;
 		}
 		m_program_cache.clear();
+		m_generic_graphics_stages.clear();
+		m_has_generic_graphics.store(false, std::memory_order_relaxed);
+		m_exact_misses.Clear();
 		m_table_programs.clear();
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
@@ -1102,6 +1105,9 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	file.Close();
 	if (stream_read_failed) {
 		m_program_cache.clear();
+		m_generic_graphics_stages.clear();
+		m_has_generic_graphics.store(false, std::memory_order_relaxed);
+		m_exact_misses.Clear();
 		m_table_programs.clear();
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
@@ -1241,6 +1247,15 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			program->second.modules.push_back(std::move(record.module));
 			program->second.modules.back().plan      = program->second.resource_plan.get();
 			program->second.modules.back().held_plan = program->second.resource_plan;
+			if (program->second.modules.back().info.bindings.generic_graphics) {
+				m_has_generic_graphics.store(true, std::memory_order_relaxed);
+				const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(program->first.stage);
+				if (std::ranges::find(program->first.static_state, GenericGraphicsKey) !=
+				        program->first.static_state.end() &&
+				    program->second.GenericModule(cursor) != nullptr) {
+					m_generic_graphics_stages.insert({program->first.stage, program->first.hash});
+				}
+			}
 			break;
 		}
 		case StoreRecordKind::TableModule: {
@@ -1262,6 +1277,7 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 		}
 		case StoreRecordKind::GraphicsPipeline: {
 			m_graphics_pipelines.try_emplace(record.pipeline);
+			m_exact_misses.Invalidate();
 			break;
 		}
 		case StoreRecordKind::NativeGraphicsPipeline: {

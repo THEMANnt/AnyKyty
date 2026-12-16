@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
@@ -251,6 +252,11 @@ struct PipelineCacheTestAccess {
 		module.specialization                = specialization;
 		program.modules.push_back(std::move(module));
 		auto [it, inserted] = cache.m_program_cache.emplace(key, std::move(program));
+		cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
+		const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(key.stage);
+		if (it->second.GenericModule(cursor) != nullptr) {
+			cache.m_generic_graphics_stages.insert({key.stage, key.hash});
+		}
 		return &it->second.modules.front();
 	}
 	static const ShaderModule* GetGenericGraphicsProgramUnlocked(
@@ -258,7 +264,7 @@ struct PipelineCacheTestAccess {
 	    uint32_t& push_data_cursor) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
 		cache.LockPrograms();
-		const auto* result = cache.GetProgram(params, input, push_data_cursor, true);
+		const auto* result = cache.GetProgram(params, input, push_data_cursor, GraphicsProgramMode::GenericOnly);
 		cache.UnlockPrograms();
 		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
 		return result;
@@ -308,7 +314,9 @@ struct PipelineCacheTestAccess {
 	static bool ResolveGraphics(PipelineCache& cache, const HW::Context& context, const HW::UserConfig& user_config,
 	                            const HW::Shader& shaders, DrawRenderState& state, bool prefer_generic)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		return cache.ResolveGraphicsPrograms(context, user_config, shaders, state, nullptr, prefer_generic);
+		return cache.ResolveGraphicsPrograms(
+		    context, user_config, shaders, state, nullptr,
+		    prefer_generic ? GraphicsProgramMode::GenericOnly : GraphicsProgramMode::ExactOnly);
 	}
 	static const ShaderModule* SeedGraphicsProgram(
 	    PipelineCache& cache, const ShaderParams& params, const ShaderPixelInputInfo& input,
@@ -341,17 +349,31 @@ struct PipelineCacheTestAccess {
 		module.specialization = specialization;
 		program.modules.push_back(std::move(module));
 		auto [it, inserted] = cache.m_program_cache.insert_or_assign(key, std::move(program));
+		if (generic_graphics) {
+			cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
+			const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(key.stage);
+			if (it->second.GenericModule(cursor) != nullptr) {
+				cache.m_generic_graphics_stages.insert({key.stage, key.hash});
+			}
+		}
 		return &it->second.modules.front();
 	}
 	static const ShaderModule* GetGraphicsProgramUnlocked(
 	    PipelineCache& cache, const ShaderParams& params, ShaderPixelInputInfo& input, uint32_t& push_data_cursor,
-	    bool prefer_generic) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	    GraphicsProgramMode mode) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
 		cache.LockPrograms();
-		const auto* result = cache.GetProgram(params, input, push_data_cursor, prefer_generic);
+		const auto* result = cache.GetProgram(params, input, push_data_cursor, mode);
 		cache.UnlockPrograms();
 		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
 		return result;
+	}
+	static const ShaderModule* GetGraphicsProgramUnlocked(
+	    PipelineCache& cache, const ShaderParams& params, ShaderPixelInputInfo& input, uint32_t& push_data_cursor,
+	    bool prefer_generic) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		return GetGraphicsProgramUnlocked(
+		    cache, params, input, push_data_cursor,
+		    prefer_generic ? GraphicsProgramMode::GenericOnly : GraphicsProgramMode::ExactOnly);
 	}
 	struct MemoryOverrideState {
 		bool     enabled        = false;
@@ -447,6 +469,13 @@ struct PipelineCacheTestAccess {
 		cache.m_last_graphics_key      = key;
 		cache.m_last_graphics_pipeline = &ready;
 		return &ready;
+	}
+	static bool HasPendingOptimized(const PipelineCache& cache, const GraphicsPipelineKey& key) {
+		return cache.m_libraries != nullptr && cache.m_libraries->HasPendingOptimized(key);
+	}
+	static bool IsUncachedGraphics(PipelineCache& cache, const GraphicsPipelineKey& key) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return cache.m_uncached_graphics.contains(key);
 	}
 };
 
@@ -2217,6 +2246,121 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 	      "recorded shader library defects did not match the number of full driver creates");
 }
 
+void ReadyNonBlockingSkipsLibraryLinkOnMiss() {
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.InitializeWithGraphicsPipelineLibrary(false, true)) {
+		Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, unavailable);
+		return;
+	}
+	Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
+	auto& graphics = gpu.graphics;
+	if (!graphics.pipeline_library_enabled || !graphics.pipeline_cache_lookup_enabled) return;
+	struct RestoreBinary {
+		GraphicContext& graphics;
+		bool            binary_enabled;
+		~RestoreBinary() { graphics.compute_pipeline_binaries = binary_enabled; }
+	} restore_binary {graphics, graphics.compute_pipeline_binaries};
+	graphics.compute_pipeline_binaries = false;
+
+	struct RestoreCreate {
+		const PFN_vkCreateGraphicsPipelines create;
+		const PFN_vkCreateGraphicsPipelines prev_global;
+		RestoreCreate()
+		    : create(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines),
+		      prev_global(g_create_graphics_pipelines) {
+			g_create_graphics_pipelines = create;
+		}
+		~RestoreCreate() {
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create;
+			g_create_graphics_pipelines                             = prev_global;
+		}
+	} restore_create;
+
+	RenderContext     render(graphics, {});
+	auto&             cache     = render.GetPipelineCache();
+	auto&             scheduler = render.GetCommandScheduler();
+	HW::Context       hw_ctx;
+	HW::ClipControl   clip {};
+	clip.dx_clip_space      = true;
+	hw_ctx.SetClipControl(clip);
+	HW::UserConfig    hw_ucfg;
+	HW::Shader        hw_sh;
+	scheduler.Begin(hw_ctx, hw_ucfg, hw_sh);
+	const GraphicsModules draw(graphics);
+
+	DrawRenderState state {};
+	state.vertex_info[0].stage.module    = &draw.vertex;
+	state.ps_active                      = true;
+	state.ps_input_info.stage.module     = &draw.pixel;
+	state.topology                       = vk::PrimitiveTopology::eTriangleList;
+	DrawTargets targets {};
+	targets.color_count                  = 1u;
+	targets.colors[0].image_id           = ImageId {1u};
+	targets.colors[0].target_slot        = 0u;
+	targets.colors[0].desc.view_info.format = vk::Format::eR8G8B8A8Unorm;
+	targets.colors[0].desc.info.samples  = 1u;
+
+	GraphicsPipelineKey key {};
+	key.stage_ids                     = {draw.vertex.id, 0u, 0u, draw.pixel.id};
+	key.rendering.color_count         = 1u;
+	key.rendering.color_formats[0]    = vk::Format::eR8G8B8A8Unorm;
+	key.static_params.color_mask[0]   = targets.colors[0].export_mapping.ApplyMask(
+	    render_target_mask_slot(hw_ctx.GetRenderTargetMask(), 0u));
+	key.static_params.negative_one_to_one = false;
+	key.static_params.depth_clip_enable   = true;
+	key.static_params.topology          = vk::PrimitiveTopology::eTriangleList;
+	key.static_params.samples           = 1u;
+	key.static_params.polygon_mode      = vk::PolygonMode::eFill;
+
+	Require(Access::UseDriverCache(cache), "could not create driver cache for ReadyNonBlocking miss test");
+	Require(Access::WarmGraphicsShaderLibraries(cache, key, draw.stages),
+	        "could not warm graphics shader libraries for ReadyNonBlocking miss test");
+
+	g_startup_gate.Reset();
+	g_startup_gate.graphics_probe                              = StartupGate::GraphicsProbe::LibraryMiss;
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines    = StartupGatedCreateGraphicsPipelines;
+	const auto defects_before                                  = GraphicsDefects::Total();
+
+	auto* first = cache.TryReadyExactGraphicsPipeline(scheduler.Current(), state, targets);
+	Check(first == nullptr, "ReadyNonBlocking miss must return nullptr when exact pipeline is absent");
+	Check(Access::IsUncachedGraphics(cache, key),
+	      "ReadyNonBlocking miss must record the missing exact key as uncached");
+	Check(!Access::HasGraphicsPipeline(cache, key),
+	      "ReadyNonBlocking miss must not insert a linked pipeline into m_graphics_pipelines");
+	Check(!Access::HasPendingOptimized(cache, key),
+	      "ReadyNonBlocking miss must not queue a background whole pipeline optimization");
+	Check(GraphicsDefects::Total() == defects_before,
+	      "ReadyNonBlocking miss must not record graphics compile defects");
+	{
+		std::lock_guard lock(g_startup_gate.mutex);
+		Check(g_startup_gate.graphics_link_lookups == 0u && g_startup_gate.graphics_created == 1u &&
+		          g_startup_gate.graphics_lookups == 1u,
+		      "ReadyNonBlocking miss must probe the whole cache once without linking libraries");
+	}
+
+	auto* second = cache.TryReadyExactGraphicsPipeline(scheduler.Current(), state, targets);
+	Check(second == nullptr && !Access::HasGraphicsPipeline(cache, key) && !Access::HasPendingOptimized(cache, key),
+	      "repeated ReadyNonBlocking lookup must stay uncached without linking or background optimization");
+	Check(GraphicsDefects::Total() == defects_before,
+	      "repeated ReadyNonBlocking miss must not record graphics compile defects");
+	{
+		std::lock_guard lock(g_startup_gate.mutex);
+		Check(g_startup_gate.graphics_created == 1u && g_startup_gate.graphics_lookups == 1u &&
+		          g_startup_gate.graphics_link_lookups == 0u,
+		      "repeated ReadyNonBlocking lookup must not re-probe or link libraries");
+	}
+	Check(!cache.KnownExactPipelineMiss(state), "an exact pipeline miss must not be known before a draw records it");
+	cache.NoteExactPipelineMiss(state, cache.ExactMissGeneration());
+	Check(cache.KnownExactPipelineMiss(state), "a recorded exact pipeline miss must be known to the next draws");
+	g_startup_gate.graphics_probe = StartupGate::GraphicsProbe::Native;
+	auto* built = cache.GetGraphicsPipeline(scheduler.Current(), state, targets);
+	Check(built != nullptr, "the exact pipeline must build outside the ready-only lookup");
+	Check(!cache.KnownExactPipelineMiss(state), "an exact pipeline entering the cache must drop the recorded miss");
+	Check(cache.TryReadyExactGraphicsPipeline(scheduler.Current(), state, targets) == built,
+	      "once the exact pipeline is in the cache, the ready-only lookup must return it");
+	scheduler.Finish();
+}
+
 void CheckPipelineLruEviction() {
 	KytyShimTests::TestVulkanDevice gpu;
 	if (const auto* unavailable = gpu.Initialize(false, true)) {
@@ -2713,6 +2857,21 @@ void GraphicsDeferredCpuFlatReadUnlocksProgramLock(GraphicContext& graphics) {
 	run_case(true, true, cpu_addr, 0x77771234u);
 	run_case(false, true, cpu_addr, 0x77775678u);
 	run_case(true, false, gpu_addr, 0x88881234u);
+	{
+		ShaderPixelInputInfo input {};
+		const std::array<uint32_t, 4> user {static_cast<uint32_t>(cpu_addr), static_cast<uint32_t>(cpu_addr >> 32u),
+		                                    static_cast<uint32_t>(sharp_addr),
+		                                    static_cast<uint32_t>(sharp_addr >> 32u)};
+		ShaderParams params;
+		params.hash = 0x77770009ull;
+		std::copy_n(user.data(), user.size(), params.user_data.data());
+		params.user_data_count = static_cast<uint32_t>(user.size());
+		uint32_t    cursor     = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Pixel);
+		const auto* mod        = Access::GetGraphicsProgramUnlocked(renderer.GetPipelineCache(), params, input, cursor,
+		                                                            GraphicsProgramMode::PreferExact);
+		Check(mod != nullptr && !mod->info.bindings.generic_graphics && mod->id == 0x77770003ull,
+		      "PreferExact selects cached exact graphics module over also-present generic module");
+	}
 }
 #endif
 
@@ -3286,6 +3445,7 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 			if (Run(device.graphics) != 0) return 1;
 		}
 		CheckPipelineLruEviction();
+		ReadyNonBlockingSkipsLibraryLinkOnMiss();
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", Name);
 		return 0;

@@ -88,6 +88,12 @@ struct TestVulkanDevice {
 		return Initialize(require_tiling, sparse);
 	}
 
+	const char* InitializeWithGraphicsPipelineLibrary(bool require_tiling, bool sparse) {
+		enableGraphicsPipelineLibrary = true;
+		driverCacheProbe = true;
+		return Initialize(require_tiling, sparse);
+	}
+
 	~TestVulkanDevice() {
 		if (graphics.allocator != nullptr) {
 			graphics.DestroyAllocator();
@@ -103,6 +109,7 @@ struct TestVulkanDevice {
 private:
 	bool driverCacheProbe = false;
 	bool requireUniformBufferStandardLayout = false;
+	bool enableGraphicsPipelineLibrary = false;
 
 	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling, bool sparse, bool report_budget, bool measure_acceleration_storage, bool markers) {
 		vk::PhysicalDeviceVulkan12Properties limits {};
@@ -204,6 +211,7 @@ private:
 		    .shaderStorageImageMultisample = supported.features.shaderStorageImageMultisample,
 		    .shaderClipDistance = supported.features.shaderClipDistance,
 		    .shaderInt64 = VK_TRUE};
+		core_features.depthClamp = enableGraphicsPipelineLibrary ? supported.features.depthClamp : VK_FALSE;
 		core_features.sparseBinding         = sparse ? VK_TRUE : VK_FALSE;
 		core_features.shaderSampledImageArrayDynamicIndexing = supported.features.shaderSampledImageArrayDynamicIndexing;
 		core_features.sparseResidencyBuffer = sparse ? VK_TRUE : VK_FALSE;
@@ -272,6 +280,21 @@ private:
 			robustness.pNext = &layouts;
 		}
 		if (host_memory) enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+		bool gpl_enabled = false;
+		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features {};
+		if (enableGraphicsPipelineLibrary && has_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+		    has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+			vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT> queried;
+			physical.getFeatures2(&queried.get<vk::PhysicalDeviceFeatures2>());
+			if (queried.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>().graphicsPipelineLibrary) {
+				enabled_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+				enabled_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+				gpl_features.graphicsPipelineLibrary = VK_TRUE;
+				gpl_features.pNext = robustness.pNext;
+				robustness.pNext = &gpl_features;
+				gpl_enabled = true;
+			}
+		}
 #ifdef __linux__
 		if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); sparse && value != nullptr && std::string_view(value) == "1" &&
 		    has_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && has_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
@@ -322,6 +345,7 @@ private:
 		graphics.memory_budget_ext_enabled = budget;
 		graphics.maintenance4_enabled = features13.maintenance4 == VK_TRUE;
 		graphics.pipeline_cache_lookup_enabled = features13.pipelineCreationCacheControl == VK_TRUE;
+		graphics.pipeline_library_enabled = gpl_enabled;
 		graphics.pipeline_binary_internal_cache_disabled = disable_internal_cache;
 		graphics.unified_image_layouts_enabled = layouts.unifiedImageLayouts;
 		graphics.physical_device_properties = properties.properties;

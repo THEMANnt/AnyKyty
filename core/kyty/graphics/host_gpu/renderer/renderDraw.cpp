@@ -1937,13 +1937,15 @@ void RenderExecutor::ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask
 	}
 }
 
+static uint64_t DrawStateTemplateKey(uint64_t state_key, const DrawTargets& targets, const DrawRenderState& state);
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_resolved,
                                             const DrawCallInfo& draw,
-                                            DrawRenderState&    state, bool prefer_generic) {
+                                            DrawRenderState&    state, GraphicsProgramMode program_mode) {
 	m_prepared_graphics_pipeline = nullptr;
 	m_context.GetImageHeap().BeginDraw();
 #if defined(ANYPS5_KYTY)
-	if (prefer_generic) PipelineCache::NoteGenericServe(GenericServe::Served);
+	if (program_mode == GraphicsProgramMode::PreferExact) PipelineCache::NoteGenericServe(GenericServe::Served);
 #endif
 	auto* const resolved_programs = std::exchange(m_resolved_programs, nullptr);
 	if (shaders_resolved && resolved_programs != nullptr &&
@@ -1964,7 +1966,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	if (!shaders_resolved) {
 		const auto begin = Common::SteadyNs();
 		Common::SkipLog::Request(0);
-		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state, prefer_generic);
+		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state, program_mode);
 		Bump(g_execute_resolve.here_ns[0], Common::SteadyNs() - begin);
 		Bump(g_execute_resolve.here[0][static_cast<size_t>(m_execute_cause)]);
 	}
@@ -2018,7 +2020,38 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 #if defined(ANYPS5_KYTY)
 		PipelineCache::NoteGenericServe(GenericServe::PipelineMissing);
 #endif
-		return PrepareDrawRenderState(buffer, false, draw, state, false);
+		return PrepareDrawRenderState(buffer, false, draw, state, GraphicsProgramMode::ExactOnly);
+	}
+	if (program_mode == GraphicsProgramMode::PreferExact &&
+	    m_context.GetPipelineCache().HasGenericGraphicsModules()) {
+		bool template_ready = false;
+		if (DrawStateTemplatesEnabled() && m_draw_resource_key != 0 && m_draw_templates != nullptr &&
+		    state.vertex_info[0].stage.module->info.stage != ShaderType::Mesh) {
+			const auto template_key = DrawStateTemplateKey(m_draw_resource_key, *m_draw_targets, state);
+			if (auto* const found = m_draw_templates->Find(template_key);
+			    found != nullptr && found->pipeline != nullptr) {
+				template_ready = true;
+			}
+		}
+		if (!template_ready) {
+			auto&      cache      = m_context.GetPipelineCache();
+			const auto generation = cache.ExactMissGeneration();
+			m_prepared_graphics_pipeline = cache.TryReadyExactGraphicsPipeline(buffer, state, *m_draw_targets);
+			if (m_prepared_graphics_pipeline == nullptr && cache.HasGenericGraphicsFallback(state)) {
+				cache.NoteExactPipelineMiss(state, generation);
+				const auto topology = state.topology;
+				const auto restart = state.primitive_restart_enable;
+				const auto offsets = state.indirect_offsets;
+				const bool indirect = state.indirect_draw;
+				ResetDrawRenderState(state, state.VertexStages().size() == 3);
+				state.topology = topology;
+				state.primitive_restart_enable = restart;
+				state.indirect_offsets = offsets;
+				state.indirect_draw = indirect;
+				m_draw_resource_key = 0;
+				return PrepareDrawRenderState(buffer, false, draw, state, GraphicsProgramMode::GenericOnly);
+			}
+		}
 	}
 	return true;
 }

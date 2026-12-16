@@ -178,6 +178,7 @@ public:
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
+	[[nodiscard]] bool HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases = false);
 	[[nodiscard]] std::optional<bool> TryIsRegionGpuModified(uint64_t address, uint64_t size,
 	                                                         bool include_depth_aliases = false);
@@ -187,6 +188,7 @@ public:
 	[[nodiscard]] bool MayHoldLazyReadbackPages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
+	[[nodiscard]] bool OverlapsSurfaceMeta(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
 	[[nodiscard]] bool ClearMeta(GuestRange written);
 	[[nodiscard]] bool CoversMeta(uint64_t address, uint64_t size);
@@ -683,6 +685,8 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	bool                        SettlePendingGuestWrites(uint64_t address, uint64_t size)
+	    KYTY_NO_THREAD_SAFETY_ANALYSIS;
 	bool                        QueueRefresh(ImageId id);
 	void                        UploadImages(std::vector<ImageId>& ids);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
