@@ -60,10 +60,8 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        auto* names = uldn_openForContext_nid_postfix("en", contexts, 2, &status);
-        Require(names != nullptr);
+        RequireThrows([&] { uldn_openForContext_nid_postfix("en", contexts, 2, &status); });
         Require(status == incoming);
-        RequireNoThrow([&] { uldn_close_nid_postfix(names); });
 
         status = incoming;
         RequireThrows([&] { uldn_openForContext_nid_postfix(nullptr, nullptr, 7, &status); });
