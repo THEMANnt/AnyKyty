@@ -196,6 +196,20 @@ class KytyAbReportTests(unittest.TestCase):
         log.write_bytes(codecs.BOM_UTF8[:2])
         self.assertEqual(kyty_ab_report.read_log(log), ["\ufffd"])
 
+    def test_appended_sessions_are_rejected_without_writing_a_report(self):
+        path = Path(self.temporary.name) / "appended.log"
+        target = Path(self.temporary.name) / "report.json"
+        lines = session_lines()
+        for second in (lines, lines[1:]):
+            with self.subTest(with_banner=second is lines):
+                path.write_text("\n".join(lines + second) + "\n", encoding="utf-8")
+                output, errors = io.StringIO(), io.StringIO()
+                with redirect_stdout(output), redirect_stderr(errors):
+                    self.assertEqual(kyty_ab_report.main([str(path), "--json", str(target)]), 1)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn("duplicate A/B phase 0; use one session per log", errors.getvalue())
+                self.assertFalse(target.exists())
+
     def test_log_without_phases(self):
         empty = Path(self.temporary.name) / "empty.log"
         empty.write_text("[kyty] runtime started\n", encoding="utf-8")
