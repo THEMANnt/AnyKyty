@@ -464,6 +464,12 @@ if(BUILD_TESTING)
         set_tests_properties(tools_progress_diff_json PROPERTIES TIMEOUT 20)
         add_test(NAME tools_progress_diff COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_diff.py)
+        add_test(NAME tools_progress_fast_analysis COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_fast_analysis.py)
+        add_test(NAME tools_sync_dependencies COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_sync_dependencies.py)
+        add_test(NAME tools_libkernel_sync_bench COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_libkernel_sync_bench.py)
         add_test(NAME progress_wrappers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_wrappers.py)
         add_test(NAME progress_read_encoding COMMAND ${Python3_EXECUTABLE}
@@ -608,6 +614,9 @@ if(BUILD_TESTING)
         add_test(NAME conventions_unknown_nids COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py)
         set_tests_properties(conventions_unknown_nids PROPERTIES TIMEOUT 20)
+        add_test(NAME conventions_duplicate_nids COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_duplicate_nids.py)
+        set_tests_properties(conventions_duplicate_nids PROPERTIES TIMEOUT 20)
         add_test(NAME conventions_debt_length COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_length.py)
         set_tests_properties(conventions_debt_length PROPERTIES TIMEOUT 20)

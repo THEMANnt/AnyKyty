@@ -63,7 +63,7 @@ def parse_log(lines):
     phases, order, arms = {}, [], None
     counters = []
     current, settled, previous = None, False, {}
-    for line in lines:
+    for line_number, line in enumerate(lines, 1):
         match = IN_RUN.search(line)
         if match:
             arms = {"phase_seconds": float(match.group(1)), "from": match.group(2), "settle_seconds": float(match.group(3)),
@@ -72,6 +72,8 @@ def parse_log(lines):
         match = BEGIN.search(line)
         if match:
             index = int(match.group(2))
+            if index in phases:
+                raise ValueError(f"line {line_number}: duplicate A/B phase {index}; use one session per log")
             phases[index] = {"phase": index, "arm": match.group(1), "begin_present": int(match.group(3)),
                              "begin_wall": float(match.group(5)), "settings": match.group(6)}
             order.append(index)
